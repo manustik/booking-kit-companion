@@ -30,7 +30,7 @@ func (p *HTTPPoster) Post(ctx context.Context, targetURL string, body []byte, he
 		return 0, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "booking-kit-companion/0.1")
+	req.Header.Set("User-Agent", "booking-kit-companion/0.2")
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
