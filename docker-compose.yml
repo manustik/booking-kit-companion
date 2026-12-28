@@ -1,0 +1,77 @@
+# Full local stack: bookingd (built from the sibling ../booking-kit checkout) + PostgreSQL,
+# companion, and the example webhook/reminder receiver.
+#
+# 1. cp .env.example .env  (and set secrets)
+# 2. docker compose up -d --build postgres bookingd webhook-receiver
+# 3. Create an API key and put it in .env as BOOKING_API_KEY:
+#      docker compose exec bookingd api-key create --tenant 00000000-0000-4000-8000-000000000001
+# 4. docker compose up -d --build companion
+#
+# Companion API: http://127.0.0.1:8090  (iCal: /ical/<ICAL_TOKEN>.ics, metrics: /metrics)
+# Receiver logs: docker compose logs -f webhook-receiver (listens on http://127.0.0.1:9000)
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: booking
+      POSTGRES_DB: booking
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  bookingd:
+    build:
+      context: ../booking-kit
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      BIND_ADDR: 0.0.0.0:8080
+      RUST_LOG: info
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+  webhook-receiver:
+    build:
+      context: .
+      dockerfile: examples/webhook-receiver/Dockerfile
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-change-me-webhook-secret}
+      REMINDER_SECRET: ${REMINDER_SECRET:-change-me-reminder-secret}
+    ports:
+      - "9000:9000"
+
+  companion:
+    build: .
+    environment:
+      BOOKING_URL: http://bookingd:8080
+      BOOKING_API_KEY: ${BOOKING_API_KEY:-}
+      WEBHOOK_URL: http://webhook-receiver:9000/events
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-change-me-webhook-secret}
+      REMINDER_URL: http://webhook-receiver:9000/reminders
+      REMINDER_SECRET: ${REMINDER_SECRET:-change-me-reminder-secret}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me-admin-token}
+      ICAL_TOKEN: ${ICAL_TOKEN:-change-me-ical-token}
+      REMINDERS: ${REMINDERS:-24h,1h}
+      LOG_FORMAT: json
+      STATE_FILE: /data/companion-state.json
+      LISTEN_ADDR: 0.0.0.0:8090
+    depends_on:
+      - bookingd
+      - webhook-receiver
+    volumes:
+      - companion-data:/data
+    ports:
+      - "8090:8090"
+
+volumes:
+  postgres-data:
+  companion-data:

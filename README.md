@@ -64,6 +64,55 @@ On startup it polls once, then every `POLL_INTERVAL` (default `5s`). Each cycle:
 
 Use `-once` to run a single cycle and exit (useful for cron-style runs or CI smoke tests).
 
+## Docker
+
+Build and run the companion on its own:
+
+```sh
+docker build -t booking-kit-companion .
+docker run --rm -p 8090:8090 -v companion-data:/data \
+  -e BOOKING_URL=http://host.docker.internal:8080 \
+  -e BOOKING_API_KEY=bk_live_... \
+  -e WEBHOOK_URL=http://host.docker.internal:9000/events \
+  -e WEBHOOK_SECRET=change-me \
+  booking-kit-companion
+```
+
+The image is a static Go binary on Alpine, runs as non-root `app` (UID 10001), persists state in
+`/data/companion-state.json`, exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
+
+### Full local stack (`docker-compose.yml`)
+
+`docker-compose.yml` brings up **PostgreSQL + `bookingd` + companion + an example webhook/reminder
+receiver** (`examples/webhook-receiver`). The `bookingd` service builds from the sibling
+`../booking-kit` checkout, so clone both repos side by side first.
+
+```sh
+cp .env.example .env                    # set secrets (never commit .env)
+docker compose up -d --build postgres bookingd webhook-receiver
+docker compose exec bookingd api-key create --tenant 00000000-0000-4000-8000-000000000001
+# copy the printed token into .env as BOOKING_API_KEY
+docker compose up -d --build companion
+docker compose logs -f webhook-receiver # signed events and reminders show up here
+```
+
+Create a resource/schedule/book with `bookingd` (or the `demo/` app from booking-kit pointing to
+`http://127.0.0.1:8080`), then watch events arrive at the receiver, inspect
+`http://127.0.0.1:8090/api/status` (Bearer `ADMIN_TOKEN`), `/metrics` and
+`http://127.0.0.1:8090/ical/<ICAL_TOKEN>.ics`. Stop everything with `docker compose down` (add `-v`
+to remove volumes).
+
+The example receiver can also run without Docker:
+
+```sh
+WEBHOOK_SECRET=change-me REMINDER_SECRET=change-me \
+  go run ./examples/webhook-receiver -listen 127.0.0.1:9000
+```
+
+It verifies `X-Booking-Signature` on `/events` and `/reminders`, rejects invalid signatures with
+`401`, caps bodies at 1 MiB and logs accepted payloads as JSON; use it as a starting point for
+email/push/chat bridges.
+
 ## Configuration
 
 Environment variables and matching flags:
@@ -84,6 +133,7 @@ Environment variables and matching flags:
 | `MAX_ATTEMPTS` | `-max-attempts` | `5` | Attempts before a delivery becomes DLQ / a reminder fails |
 | `ADMIN_TOKEN` | `-admin-token` | empty (open) | Bearer token protecting `/api/*` |
 | `ICAL_TOKEN` | `-ical-token` | empty | When set, the feed lives at `/ical/<token>.ics`; `/ical.ics` returns 404 |
+| `LOG_FORMAT` | `-log-format` | `text` | Structured log format: `text` or `json` |
 
 ## Behaviour
 
@@ -141,6 +191,7 @@ Environment variables and matching flags:
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/healthz` | none | `{"status":"ok"}` |
+| `GET` | `/metrics` | none | Prometheus text metrics: process counters and state gauges |
 | `GET` | `/api/status` | admin | Cursor, counts of bookings/reminders/deliveries, enabled features |
 | `GET` | `/api/bookings?status=` | admin | Booking projection |
 | `GET` | `/api/reminders?status=` | admin | Reminders (`pending`, `sent`, `failed`, `cancelled`) |
@@ -154,6 +205,12 @@ open when it is empty (the default listen address is `127.0.0.1` only). Response
 small `{"error":"..."}` shape for failures. `Retry` and all other state mutations are persisted
 atomically.
 
+`/metrics` is unauthenticated by design (like `/healthz`); restrict it at the network layer if the
+companion is exposed. It reports counters (`booking_companion_events_processed_total`,
+`sync_errors_total`, `webhook_delivered_total`, `webhook_failures_total`, `webhook_dlq_total`,
+`reminders_sent_total`, `reminder_failures_total`) and gauges for cursor, bookings, reminders and
+deliveries by status.
+
 ## Development
 
 ```sh
@@ -161,7 +218,14 @@ gofmt -l .            # should print nothing
 go vet ./...
 go test ./...
 go test -race ./...   # Linux/macOS (requires cgo)
+
+# End-to-end test against a real bookingd binary (also runs in CI):
+BOOKINGD_BIN=/path/to/bookingd go test ./integration -count=1 -v
 ```
+
+The integration test starts a temporary `bookingd` (SQLite), creates a resource, schedule, hold,
+confirmed booking, direct booking and cancellation, then runs the companion's sync, signed webhook
+delivery, reminder scheduling, iCal and metrics assertions against it.
 
 Layout:
 
@@ -170,8 +234,11 @@ Layout:
 | `cmd/booking-kit-companion` | CLI/flags, polling loop, graceful shutdown, HTTP server |
 | `internal/booking` | `bookingd` event feed client and event/booking JSON shapes |
 | `internal/state` | JSON state store (atomic writes, 0600) |
-| `internal/companion` | Event projection, reminders, webhook retries/DLQ, signing, HTTP handler |
+| `internal/companion` | Event projection, reminders, webhook retries/DLQ, signing, metrics, HTTP handler |
 | `internal/ical` | RFC 5545 rendering (escaping, UTF-8-safe 75-octet folding, CRLF) |
+| `examples/webhook-receiver` | Example signed webhook/reminder sink (source + tests + Dockerfile) |
+| `integration` | End-to-end test against a real `bookingd` (runs when `BOOKINGD_BIN` is set) |
+| `Dockerfile`, `docker-compose.yml`, `.env.example` | Container image and full local stack |
 | `LICENSE` | Apache-2.0 |
 
 ## Limitations
@@ -180,7 +247,8 @@ Layout:
   rewrites the file on each update. For very high event volumes or active/active replicas, replace
   `internal/state` with a SQL database and add leader election.
 - Event polling is cursor-based (no SSE/WebSocket); `POLL_INTERVAL` controls latency.
-- Webhooks and reminders are delivered sequentially inside a cycle.
+- Webhooks and reminders are delivered sequentially inside a cycle (one at a time); a slow receiver
+  delays the rest of that cycle.
 - The iCal feed exposes upcoming confirmed bookings known to the companion; protect the URL with
   `ICAL_TOKEN` if it is reachable beyond localhost.
 

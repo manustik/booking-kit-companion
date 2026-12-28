@@ -3,4 +3,7 @@
 *.test
 companion-state.json
 companion-state.json.tmp
+.env
+.env.*
+!.env.example
 .DS_Store

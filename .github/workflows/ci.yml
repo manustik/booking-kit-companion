@@ -68,3 +68,76 @@ jobs:
 
       - name: Run govulncheck
         run: govulncheck ./...
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build companion image
+        run: docker build -t booking-kit-companion:ci .
+
+      - name: Smoke test companion image
+        run: docker run --rm booking-kit-companion:ci -h | grep -q "booking-url"
+
+      - name: Build example webhook receiver image
+        run: docker build -f examples/webhook-receiver/Dockerfile -t booking-kit-companion-receiver:ci .
+
+      - name: Smoke test example webhook receiver image
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name receiver-ci -p 9000:9000 \
+            -e WEBHOOK_SECRET=ci-secret \
+            -e REMINDER_SECRET=ci-secret \
+            booking-kit-companion-receiver:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9000/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:9000/healthz | grep -q '"status":"ok"'
+          docker stop receiver-ci
+
+      - name: Validate docker compose configuration
+        env:
+          BOOKING_API_KEY: bk_ci_placeholder
+        run: |
+          mkdir -p ../booking-kit
+          docker compose config --quiet
+
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout booking-kit (released bookingd)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: manustik/booking-kit
+          ref: v1.0.1
+          path: .integration/booking-kit
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "stable"
+          cache: true
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Build bookingd
+        run: cargo +1.100.1 build --locked -p booking-http --bin bookingd --manifest-path .integration/booking-kit/Cargo.toml
+
+      - name: Run integration test against real bookingd
+        env:
+          BOOKINGD_BIN: ${{ github.workspace }}/.integration/booking-kit/target/debug/bookingd
+        run: go test ./integration -count=1 -v

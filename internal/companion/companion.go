@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/manustik/booking-kit-companion/internal/booking"
@@ -59,6 +60,14 @@ type Companion struct {
 	cfg    Config
 	now    func() time.Time
 	logger *slog.Logger
+
+	eventsProcessed  atomic.Int64
+	syncErrors       atomic.Int64
+	webhookDelivered atomic.Int64
+	webhookFailures  atomic.Int64
+	webhookDLQ       atomic.Int64
+	remindersSent    atomic.Int64
+	reminderFailures atomic.Int64
 }
 
 // New builds a companion over a persistent store and an event source.
@@ -106,6 +115,7 @@ func (c *Companion) SyncOnce(ctx context.Context) (int, error) {
 		cursor := c.store.Snapshot().Cursor
 		page, err := c.source.ListEvents(ctx, cursor, pageLimit)
 		if err != nil {
+			c.syncErrors.Add(1)
 			return total, err
 		}
 		if len(page.Events) == 0 {
@@ -115,6 +125,7 @@ func (c *Companion) SyncOnce(ctx context.Context) (int, error) {
 			if err := c.processEvent(event); err != nil {
 				return total, err
 			}
+			c.eventsProcessed.Add(1)
 			total++
 		}
 		if len(page.Events) < pageLimit || page.NextAfter == nil {
@@ -310,6 +321,7 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 		}
 		statusCode, sendErr := c.poster.Post(ctx, c.cfg.WebhookURL, delivery.Body, headers)
 		attemptNow := c.now()
+		movedToDLQ := false
 		updateErr := c.store.Update(func(st *state.State) error {
 			for i := range st.Deliveries {
 				item := &st.Deliveries[i]
@@ -333,6 +345,7 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 					if item.Attempts >= c.cfg.MaxAttempts {
 						item.Status = state.DeliveryDLQ
 						item.NextAttemptAt = nil
+						movedToDLQ = true
 					} else {
 						next := attemptNow.Add(Backoff(c.cfg.RetryBase, item.Attempts, c.cfg.MaxBackoff))
 						item.NextAttemptAt = &next
@@ -346,6 +359,10 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 			c.logger.Error("persist webhook result", "delivery_id", delivery.ID, "error", updateErr)
 		}
 		if sendErr != nil || statusCode < 200 || statusCode >= 300 {
+			c.webhookFailures.Add(1)
+			if movedToDLQ {
+				c.webhookDLQ.Add(1)
+			}
 			c.logger.Warn("webhook delivery failed",
 				"delivery_id", delivery.ID,
 				"event", delivery.EventKind,
@@ -353,6 +370,7 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 				"error", errorText(sendErr, statusCode),
 			)
 		} else {
+			c.webhookDelivered.Add(1)
 			c.logger.Info("webhook delivered", "delivery_id", delivery.ID, "event", delivery.EventKind)
 		}
 	}
@@ -441,11 +459,14 @@ func (c *Companion) DispatchReminders(ctx context.Context) {
 			c.logger.Error("persist reminder result", "reminder_id", reminder.ID, "error", updateErr)
 		}
 		if sendErr != nil || (c.cfg.ReminderURL != "" && (statusCode < 200 || statusCode >= 300)) {
+			c.reminderFailures.Add(1)
 			c.logger.Warn("reminder delivery failed",
 				"reminder_id", reminder.ID,
 				"status_code", statusCode,
 				"error", errorText(sendErr, statusCode),
 			)
+		} else {
+			c.remindersSent.Add(1)
 		}
 	}
 }
