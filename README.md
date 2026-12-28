@@ -66,34 +66,55 @@ Use `-once` to run a single cycle and exit (useful for cron-style runs or CI smo
 
 ## Docker
 
-Build and run the companion on its own:
+Published images are on GitHub Container Registry for every `vX.Y.Z` tag
+(`linux/amd64` and `linux/arm64`, built with SBOM + provenance):
+
+- `ghcr.io/manustik/booking-kit-companion:<version>` (`latest` also updated)
+- `ghcr.io/manustik/booking-kit-companion-receiver:<version>`
 
 ```sh
-docker build -t booking-kit-companion .
+docker pull ghcr.io/manustik/booking-kit-companion:latest
 docker run --rm -p 8090:8090 -v companion-data:/data \
   -e BOOKING_URL=http://host.docker.internal:8080 \
   -e BOOKING_API_KEY=bk_live_... \
   -e WEBHOOK_URL=http://host.docker.internal:9000/events \
   -e WEBHOOK_SECRET=change-me \
-  booking-kit-companion
+  ghcr.io/manustik/booking-kit-companion:latest
+```
+
+Or build locally:
+
+```sh
+docker build --build-arg VERSION=dev -t booking-kit-companion:dev .
 ```
 
 The image is a static Go binary on Alpine, runs as non-root `app` (UID 10001), persists state in
 `/data/companion-state.json`, exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
+`./booking-kit-companion -version` prints the build version.
 
 ### Full local stack (`docker-compose.yml`)
 
-`docker-compose.yml` brings up **PostgreSQL + `bookingd` + companion + an example webhook/reminder
-receiver** (`examples/webhook-receiver`). The `bookingd` service builds from the sibling
-`../booking-kit` checkout, so clone both repos side by side first.
+`docker-compose.yml` brings up **PostgreSQL + `bookingd` + companion + the example webhook/reminder
+receiver** from published GHCR images (`BOOKINGD_VERSION` defaults to `1.1.0`,
+`COMPANION_VERSION` to `0.1.0`):
 
 ```sh
 cp .env.example .env                    # set secrets (never commit .env)
-docker compose up -d --build postgres bookingd webhook-receiver
+docker compose pull
+docker compose up -d postgres bookingd webhook-receiver
 docker compose exec bookingd api-key create --tenant 00000000-0000-4000-8000-000000000001
 # copy the printed token into .env as BOOKING_API_KEY
-docker compose up -d --build companion
+docker compose up -d companion
 docker compose logs -f webhook-receiver # signed events and reminders show up here
+```
+
+To build everything from local source instead (requires a sibling `../booking-kit` checkout next
+to this repo):
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build postgres bookingd webhook-receiver
+# ...create the API key as above, then:
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build companion
 ```
 
 Create a resource/schedule/book with `bookingd` (or the `demo/` app from booking-kit pointing to
@@ -227,6 +248,13 @@ The integration test starts a temporary `bookingd` (SQLite), creates a resource,
 confirmed booking, direct booking and cancellation, then runs the companion's sync, signed webhook
 delivery, reminder scheduling, iCal and metrics assertions against it.
 
+### Releasing
+
+Push a `vX.Y.Z` tag (for example `v0.1.0`). `.github/workflows/release.yml` builds static binaries
+for linux/darwin/windows (amd64 + arm64 where applicable) with checksums, creates the GitHub
+Release, and pushes multi-arch companion + receiver images with semver tags to GHCR. The CI
+workflow checks `integration` against the released `booking-kit` tag (`v1.0.1`).
+
 Layout:
 
 | Path | Contents |
@@ -238,7 +266,7 @@ Layout:
 | `internal/ical` | RFC 5545 rendering (escaping, UTF-8-safe 75-octet folding, CRLF) |
 | `examples/webhook-receiver` | Example signed webhook/reminder sink (source + tests + Dockerfile) |
 | `integration` | End-to-end test against a real `bookingd` (runs when `BOOKINGD_BIN` is set) |
-| `Dockerfile`, `docker-compose.yml`, `.env.example` | Container image and full local stack |
+| `Dockerfile`, `docker-compose.yml`, `docker-compose.build.yml`, `.env.example` | Container image, published-image stack and local build override |
 | `LICENSE` | Apache-2.0 |
 
 ## Limitations

@@ -104,9 +104,7 @@ jobs:
       - name: Validate docker compose configuration
         env:
           BOOKING_API_KEY: bk_ci_placeholder
-        run: |
-          mkdir -p ../booking-kit
-          docker compose config --quiet
+        run: docker compose config --quiet
 
   integration:
     name: integration
