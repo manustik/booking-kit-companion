@@ -293,8 +293,10 @@ delivery, reminder scheduling, iCal and metrics assertions against it.
 Push a `vX.Y.Z` tag (for example `v0.2.0`). `.github/workflows/release.yml` builds static binaries
 (built with `-tags sqlite`, so they include both state backends) for linux/darwin/windows
 (amd64 + arm64 where applicable) with checksums, creates the GitHub Release, and pushes multi-arch
-companion + receiver images with semver tags to GHCR. The CI workflow checks `integration` against
-the released `booking-kit` tag (`v1.1.0`).
+companion + receiver images with semver tags to GHCR. Release binaries are covered by GitHub build
+provenance attestations (`gh attestation verify <file> --repo manustik/booking-kit-companion`), and
+images are published with SBOM + provenance attestations. The CI workflow checks `integration`
+against the released `booking-kit` tag (`v1.1.0`).
 
 Layout:
 
@@ -338,6 +340,9 @@ Layout:
 - **Report vulnerabilities privately**: see [`SECURITY.md`](SECURITY.md) and never open a public
   issue for a security problem.
 - Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.24 and
-  stable, `govulncheck`, CodeQL); workflows pin third-party actions to commit SHAs with minimal
-  `GITHUB_TOKEN` permissions; Dependabot alerts/security updates, secret scanning with push
-  protection, private vulnerability reporting and CodeQL code scanning are enabled on GitHub.
+  stable running default and `-tags sqlite` suites with `-race`, `govulncheck`, CodeQL, `docker`,
+  `integration`); workflows pin third-party actions to commit SHAs with `persist-credentials:
+  false` and minimal `GITHUB_TOKEN` permissions; Dependabot alerts/security updates, secret
+  scanning with push protection, private vulnerability reporting, CodeQL code scanning, OpenSSF
+  Scorecard (weekly + on push to `main`, SARIF upload) and Dependency Review on PRs are enabled.
+  Release binaries carry build provenance attestations and images carry SBOM + provenance.
