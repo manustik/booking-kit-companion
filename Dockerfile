@@ -18,6 +18,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 COPY --from=build /out/booking-kit-companion /usr/local/bin/booking-kit-companion
 USER app
 ENV STATE_FILE=/data/companion-state.json
+ENV LISTEN_ADDR=0.0.0.0:8090
 VOLUME ["/data"]
 EXPOSE 8090
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
