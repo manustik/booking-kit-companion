@@ -192,3 +192,9 @@ Layout:
 - Treat the state file (it contains raw event payloads) and logs as sensitive.
 - Webhook consumers must verify `X-Booking-Signature` with constant-time comparison and deduplicate
   by `X-Booking-Delivery`.
+- **Report vulnerabilities privately**: see [`SECURITY.md`](SECURITY.md) and never open a public
+  issue for a security problem.
+- Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.24 and
+  stable, `govulncheck`, CodeQL); workflows pin third-party actions to commit SHAs with minimal
+  `GITHUB_TOKEN` permissions; Dependabot alerts/security updates, secret scanning with push
+  protection, private vulnerability reporting and CodeQL code scanning are enabled on GitHub.
