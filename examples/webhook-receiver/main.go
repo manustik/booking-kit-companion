@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -134,8 +135,16 @@ func verifySignature(secret, header string, body []byte) bool {
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
-	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(header), []byte(expected))
+	expected := []byte("sha256=" + hex.EncodeToString(mac.Sum(nil)))
+	// While the sender rotates secrets it emits one signature per active secret, comma-separated
+	// (newest first). Accept the request when any of them matches our secret.
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate != "" && hmac.Equal([]byte(candidate), expected) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

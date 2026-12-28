@@ -41,7 +41,7 @@ jobs:
             ext=""
             if [ "$os" = "windows" ]; then ext=".exe"; fi
             out="dist/booking-kit-companion_${version}_${os}_${arch}${ext}"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -tags sqlite -trimpath \
               -ldflags="-s -w -X main.version=${version}" \
               -o "$out" ./cmd/booking-kit-companion
           done

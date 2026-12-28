@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,11 +39,22 @@ var (
 
 // Config holds the runtime options of the companion.
 type Config struct {
-	WebhookURL      string
-	WebhookSecret   string
-	ReminderURL     string
-	ReminderSecret  string
+	WebhookURL    string
+	WebhookSecret string
+	// WebhookSecrets enables secret rotation: the first entry signs deliveries, and every entry
+	// is emitted as an accepted signature (X-Booking-Signature: sig1,sig2). When empty,
+	// WebhookSecret is used as the single secret.
+	WebhookSecrets []string
+	ReminderURL    string
+	ReminderSecret string
+	// ReminderSecrets mirrors WebhookSecrets for reminder payloads.
+	ReminderSecrets []string
 	ReminderOffsets []time.Duration
+	// WebhookEvents optionally restricts webhook deliveries to these event kinds (exact match,
+	// or a trailing `*` prefix match such as `booking.*`). Empty delivers every event kind.
+	WebhookEvents []string
+	// DeliveryWorkers is the number of concurrent workers for due webhook/reminder deliveries.
+	DeliveryWorkers int
 	MaxAttempts     int
 	RetryBase       time.Duration
 	MaxBackoff      time.Duration
@@ -54,7 +66,7 @@ type Config struct {
 
 // Companion is the event consumer and automation engine.
 type Companion struct {
-	store  *state.Store
+	store  state.Backend
 	source booking.EventSource
 	poster Poster
 	cfg    Config
@@ -68,12 +80,25 @@ type Companion struct {
 	webhookDLQ       atomic.Int64
 	remindersSent    atomic.Int64
 	reminderFailures atomic.Int64
+
+	webhookLatency  latencyHistogram
+	reminderLatency latencyHistogram
+	syncLatency     latencyHistogram
 }
 
-// New builds a companion over a persistent store and an event source.
-func New(store *state.Store, source booking.EventSource, poster Poster, cfg Config) *Companion {
+// New builds a companion over a persistent state backend and an event source.
+func New(store state.Backend, source booking.EventSource, poster Poster, cfg Config) *Companion {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if len(cfg.WebhookSecrets) == 0 {
+		cfg.WebhookSecrets = []string{cfg.WebhookSecret}
+	}
+	if len(cfg.ReminderSecrets) == 0 {
+		cfg.ReminderSecrets = []string{cfg.ReminderSecret}
+	}
+	if cfg.DeliveryWorkers <= 0 {
+		cfg.DeliveryWorkers = 1
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = defaultMaxAttempts
@@ -110,6 +135,8 @@ func (c *Companion) Snapshot() state.State {
 
 // SyncOnce fetches and applies all available event pages. It returns the number of events read.
 func (c *Companion) SyncOnce(ctx context.Context) (int, error) {
+	started := time.Now()
+	defer func() { c.syncLatency.Observe(time.Since(started)) }()
 	total := 0
 	for {
 		cursor := c.store.Snapshot().Cursor
@@ -144,7 +171,7 @@ func (c *Companion) processEvent(event booking.Event) error {
 		}
 		now := c.now()
 
-		if c.cfg.WebhookURL != "" {
+		if c.cfg.WebhookURL != "" && c.kindAllowed(event.Kind) {
 			body, err := json.Marshal(event)
 			if err != nil {
 				return fmt.Errorf("encode event %d: %w", event.Seq, err)
@@ -299,13 +326,67 @@ func shortID(id string) string {
 	return id
 }
 
-// DispatchWebhooks attempts every pending delivery that is due at the current clock time.
+// kindAllowed reports whether event kind passes the optional WebhookEvents filter.
+func (c *Companion) kindAllowed(kind string) bool {
+	if len(c.cfg.WebhookEvents) == 0 {
+		return true
+	}
+	for _, pattern := range c.cfg.WebhookEvents {
+		if pattern == kind {
+			return true
+		}
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && strings.HasPrefix(kind, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// forEachConcurrent runs fn(0..n-1) on up to DeliveryWorkers goroutines and waits for all of them.
+func (c *Companion) forEachConcurrent(n int, fn func(int)) {
+	if n <= 0 {
+		return
+	}
+	workers := c.cfg.DeliveryWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > n {
+		workers = n
+	}
+	if workers == 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				fn(i)
+			}
+		}()
+	}
+	for i := 0; i < n; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// DispatchWebhooks attempts every pending delivery that is due at the current clock time,
+// using up to Config.DeliveryWorkers concurrent workers.
 func (c *Companion) DispatchWebhooks(ctx context.Context) {
 	if c.cfg.WebhookURL == "" {
 		return
 	}
 	now := c.now()
 	snapshot := c.store.Snapshot()
+	due := make([]state.Delivery, 0, len(snapshot.Deliveries))
 	for _, delivery := range snapshot.Deliveries {
 		if delivery.Status != state.DeliveryPending {
 			continue
@@ -313,66 +394,73 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 		if delivery.NextAttemptAt != nil && delivery.NextAttemptAt.After(now) {
 			continue
 		}
-		headers := map[string]string{
-			"X-Booking-Event":     delivery.EventKind,
-			"X-Booking-Delivery":  delivery.ID,
-			"X-Booking-Event-Seq": strconv.FormatInt(delivery.EventSeq, 10),
-			"X-Booking-Signature": Sign(c.cfg.WebhookSecret, delivery.Body),
-		}
-		statusCode, sendErr := c.poster.Post(ctx, c.cfg.WebhookURL, delivery.Body, headers)
-		attemptNow := c.now()
-		movedToDLQ := false
-		updateErr := c.store.Update(func(st *state.State) error {
-			for i := range st.Deliveries {
-				item := &st.Deliveries[i]
-				if item.ID != delivery.ID || item.Status != state.DeliveryPending {
-					continue
-				}
-				item.Attempts++
-				item.LastAttemptAt = &attemptNow
-				item.LastStatusCode = statusCode
-				if sendErr == nil && statusCode >= 200 && statusCode < 300 {
-					item.Status = state.DeliveryDelivered
-					item.DeliveredAt = &attemptNow
-					item.NextAttemptAt = nil
-					item.LastError = ""
+		due = append(due, delivery)
+	}
+	c.forEachConcurrent(len(due), func(i int) { c.deliverWebhook(ctx, due[i]) })
+}
+
+func (c *Companion) deliverWebhook(ctx context.Context, delivery state.Delivery) {
+	headers := map[string]string{
+		"X-Booking-Event":     delivery.EventKind,
+		"X-Booking-Delivery":  delivery.ID,
+		"X-Booking-Event-Seq": strconv.FormatInt(delivery.EventSeq, 10),
+		"X-Booking-Signature": SignMany(c.cfg.WebhookSecrets, delivery.Body),
+	}
+	started := time.Now()
+	statusCode, sendErr := c.poster.Post(ctx, c.cfg.WebhookURL, delivery.Body, headers)
+	c.webhookLatency.Observe(time.Since(started))
+	attemptNow := c.now()
+	movedToDLQ := false
+	updateErr := c.store.Update(func(st *state.State) error {
+		for i := range st.Deliveries {
+			item := &st.Deliveries[i]
+			if item.ID != delivery.ID || item.Status != state.DeliveryPending {
+				continue
+			}
+			item.Attempts++
+			item.LastAttemptAt = &attemptNow
+			item.LastStatusCode = statusCode
+			if sendErr == nil && statusCode >= 200 && statusCode < 300 {
+				item.Status = state.DeliveryDelivered
+				item.DeliveredAt = &attemptNow
+				item.NextAttemptAt = nil
+				item.LastError = ""
+			} else {
+				if sendErr != nil {
+					item.LastError = sendErr.Error()
 				} else {
-					if sendErr != nil {
-						item.LastError = sendErr.Error()
-					} else {
-						item.LastError = fmt.Sprintf("unexpected HTTP status %d", statusCode)
-					}
-					if item.Attempts >= c.cfg.MaxAttempts {
-						item.Status = state.DeliveryDLQ
-						item.NextAttemptAt = nil
-						movedToDLQ = true
-					} else {
-						next := attemptNow.Add(Backoff(c.cfg.RetryBase, item.Attempts, c.cfg.MaxBackoff))
-						item.NextAttemptAt = &next
-					}
+					item.LastError = fmt.Sprintf("unexpected HTTP status %d", statusCode)
 				}
-				break
+				if item.Attempts >= c.cfg.MaxAttempts {
+					item.Status = state.DeliveryDLQ
+					item.NextAttemptAt = nil
+					movedToDLQ = true
+				} else {
+					next := attemptNow.Add(Backoff(c.cfg.RetryBase, item.Attempts, c.cfg.MaxBackoff))
+					item.NextAttemptAt = &next
+				}
 			}
-			return nil
-		})
-		if updateErr != nil {
-			c.logger.Error("persist webhook result", "delivery_id", delivery.ID, "error", updateErr)
+			break
 		}
-		if sendErr != nil || statusCode < 200 || statusCode >= 300 {
-			c.webhookFailures.Add(1)
-			if movedToDLQ {
-				c.webhookDLQ.Add(1)
-			}
-			c.logger.Warn("webhook delivery failed",
-				"delivery_id", delivery.ID,
-				"event", delivery.EventKind,
-				"status_code", statusCode,
-				"error", errorText(sendErr, statusCode),
-			)
-		} else {
-			c.webhookDelivered.Add(1)
-			c.logger.Info("webhook delivered", "delivery_id", delivery.ID, "event", delivery.EventKind)
+		return nil
+	})
+	if updateErr != nil {
+		c.logger.Error("persist webhook result", "delivery_id", delivery.ID, "error", updateErr)
+	}
+	if sendErr != nil || statusCode < 200 || statusCode >= 300 {
+		c.webhookFailures.Add(1)
+		if movedToDLQ {
+			c.webhookDLQ.Add(1)
 		}
+		c.logger.Warn("webhook delivery failed",
+			"delivery_id", delivery.ID,
+			"event", delivery.EventKind,
+			"status_code", statusCode,
+			"error", errorText(sendErr, statusCode),
+		)
+	} else {
+		c.webhookDelivered.Add(1)
+		c.logger.Info("webhook delivered", "delivery_id", delivery.ID, "event", delivery.EventKind)
 	}
 }
 
@@ -381,93 +469,100 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 func (c *Companion) DispatchReminders(ctx context.Context) {
 	now := c.now()
 	snapshot := c.store.Snapshot()
+	due := make([]state.Reminder, 0, len(snapshot.Reminders))
 	for _, reminder := range snapshot.Reminders {
 		if reminder.Status != state.ReminderPending {
 			continue
 		}
-		due := reminder.DueAt
+		at := reminder.DueAt
 		if reminder.NextAttemptAt != nil {
-			due = *reminder.NextAttemptAt
+			at = *reminder.NextAttemptAt
 		}
-		if due.After(now) {
+		if at.After(now) {
 			continue
 		}
+		due = append(due, reminder)
+	}
+	c.forEachConcurrent(len(due), func(i int) { c.deliverReminder(ctx, due[i]) })
+}
 
-		statusCode := 0
-		var sendErr error
-		if c.cfg.ReminderURL != "" {
-			payload := map[string]any{
-				"type":           "reminder.due",
-				"reminder_id":    reminder.ID,
-				"booking_id":     reminder.BookingID,
-				"offset_seconds": reminder.OffsetSeconds,
-				"due_at":         reminder.DueAt,
-				"starts_at":      reminder.StartsAt,
-				"summary":        reminder.Summary,
+func (c *Companion) deliverReminder(ctx context.Context, reminder state.Reminder) {
+	statusCode := 0
+	var sendErr error
+	started := time.Now()
+	if c.cfg.ReminderURL != "" {
+		payload := map[string]any{
+			"type":           "reminder.due",
+			"reminder_id":    reminder.ID,
+			"booking_id":     reminder.BookingID,
+			"offset_seconds": reminder.OffsetSeconds,
+			"due_at":         reminder.DueAt,
+			"starts_at":      reminder.StartsAt,
+			"summary":        reminder.Summary,
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			sendErr = err
+		} else {
+			headers := map[string]string{
+				"X-Booking-Reminder":  reminder.ID,
+				"X-Booking-Signature": SignMany(c.cfg.ReminderSecrets, body),
 			}
-			body, err := json.Marshal(payload)
-			if err != nil {
-				sendErr = err
+			statusCode, sendErr = c.poster.Post(ctx, c.cfg.ReminderURL, body, headers)
+		}
+	} else {
+		c.logger.Info("reminder due",
+			"reminder_id", reminder.ID,
+			"booking_id", reminder.BookingID,
+			"starts_at", reminder.StartsAt.Format(time.RFC3339),
+			"summary", reminder.Summary,
+		)
+	}
+	c.reminderLatency.Observe(time.Since(started))
+
+	attemptNow := c.now()
+	updateErr := c.store.Update(func(st *state.State) error {
+		for i := range st.Reminders {
+			item := &st.Reminders[i]
+			if item.ID != reminder.ID || item.Status != state.ReminderPending {
+				continue
+			}
+			item.Attempts++
+			if sendErr == nil && (c.cfg.ReminderURL == "" || (statusCode >= 200 && statusCode < 300)) {
+				item.Status = state.ReminderSent
+				item.SentAt = &attemptNow
+				item.NextAttemptAt = nil
+				item.LastError = ""
 			} else {
-				headers := map[string]string{
-					"X-Booking-Reminder":  reminder.ID,
-					"X-Booking-Signature": Sign(c.cfg.ReminderSecret, body),
-				}
-				statusCode, sendErr = c.poster.Post(ctx, c.cfg.ReminderURL, body, headers)
-			}
-		} else {
-			c.logger.Info("reminder due",
-				"reminder_id", reminder.ID,
-				"booking_id", reminder.BookingID,
-				"starts_at", reminder.StartsAt.Format(time.RFC3339),
-				"summary", reminder.Summary,
-			)
-		}
-
-		attemptNow := c.now()
-		updateErr := c.store.Update(func(st *state.State) error {
-			for i := range st.Reminders {
-				item := &st.Reminders[i]
-				if item.ID != reminder.ID || item.Status != state.ReminderPending {
-					continue
-				}
-				item.Attempts++
-				if sendErr == nil && (c.cfg.ReminderURL == "" || (statusCode >= 200 && statusCode < 300)) {
-					item.Status = state.ReminderSent
-					item.SentAt = &attemptNow
-					item.NextAttemptAt = nil
-					item.LastError = ""
+				if sendErr != nil {
+					item.LastError = sendErr.Error()
 				} else {
-					if sendErr != nil {
-						item.LastError = sendErr.Error()
-					} else {
-						item.LastError = fmt.Sprintf("unexpected HTTP status %d", statusCode)
-					}
-					if item.Attempts >= c.cfg.MaxAttempts {
-						item.Status = state.ReminderFailed
-						item.NextAttemptAt = nil
-					} else {
-						next := attemptNow.Add(Backoff(c.cfg.RetryBase, item.Attempts, c.cfg.MaxBackoff))
-						item.NextAttemptAt = &next
-					}
+					item.LastError = fmt.Sprintf("unexpected HTTP status %d", statusCode)
 				}
-				break
+				if item.Attempts >= c.cfg.MaxAttempts {
+					item.Status = state.ReminderFailed
+					item.NextAttemptAt = nil
+				} else {
+					next := attemptNow.Add(Backoff(c.cfg.RetryBase, item.Attempts, c.cfg.MaxBackoff))
+					item.NextAttemptAt = &next
+				}
 			}
-			return nil
-		})
-		if updateErr != nil {
-			c.logger.Error("persist reminder result", "reminder_id", reminder.ID, "error", updateErr)
+			break
 		}
-		if sendErr != nil || (c.cfg.ReminderURL != "" && (statusCode < 200 || statusCode >= 300)) {
-			c.reminderFailures.Add(1)
-			c.logger.Warn("reminder delivery failed",
-				"reminder_id", reminder.ID,
-				"status_code", statusCode,
-				"error", errorText(sendErr, statusCode),
-			)
-		} else {
-			c.remindersSent.Add(1)
-		}
+		return nil
+	})
+	if updateErr != nil {
+		c.logger.Error("persist reminder result", "reminder_id", reminder.ID, "error", updateErr)
+	}
+	if sendErr != nil || (c.cfg.ReminderURL != "" && (statusCode < 200 || statusCode >= 300)) {
+		c.reminderFailures.Add(1)
+		c.logger.Warn("reminder delivery failed",
+			"reminder_id", reminder.ID,
+			"status_code", statusCode,
+			"error", errorText(sendErr, statusCode),
+		)
+	} else {
+		c.remindersSent.Add(1)
 	}
 }
 

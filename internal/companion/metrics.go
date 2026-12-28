@@ -51,5 +51,8 @@ func (c *Companion) Metrics() string {
 	writeMetric("booking_companion_deliveries_pending", "Webhook deliveries pending.", "gauge", int64(counts["deliveries_"+state.DeliveryPending]))
 	writeMetric("booking_companion_deliveries_delivered", "Webhook deliveries delivered.", "gauge", int64(counts["deliveries_"+state.DeliveryDelivered]))
 	writeMetric("booking_companion_deliveries_dlq", "Webhook deliveries in the DLQ.", "gauge", int64(counts["deliveries_"+state.DeliveryDLQ]))
+	c.webhookLatency.render(&out, "booking_companion_webhook_delivery_duration_seconds", "Webhook delivery attempt latency in seconds.")
+	c.reminderLatency.render(&out, "booking_companion_reminder_delivery_duration_seconds", "Reminder delivery attempt latency in seconds.")
+	c.syncLatency.render(&out, "booking_companion_sync_duration_seconds", "Event sync cycle latency in seconds.")
 	return out.String()
 }

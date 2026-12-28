@@ -19,6 +19,8 @@ func (c *Companion) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "booking-kit-companion"})
 	})
+	mux.HandleFunc("GET /{$}", c.handleDashboard)
+	mux.HandleFunc("GET /dashboard", c.handleDashboard)
 	mux.HandleFunc("GET /metrics", c.handleMetrics)
 	mux.HandleFunc("GET /api/status", c.admin(c.handleStatus))
 	mux.HandleFunc("GET /api/bookings", c.admin(c.handleBookings))

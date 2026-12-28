@@ -4,15 +4,20 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/manustik/booking-kit-companion.svg)](https://pkg.go.dev/github.com/manustik/booking-kit-companion)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A small, zero-dependency Go service that consumes the **booking-kit** outbox (`GET /v1/events`) and
-automates the parts a booking product usually needs next:
+A small Go service (standard library only in the default build) that consumes the **booking-kit**
+outbox (`GET /v1/events`) and automates the parts a booking product usually needs next:
 
 - **reminders** before confirmed bookings (configurable lead times, e.g. 24 h and 1 h);
-- **signed outbound webhooks** for every booking/hold event, with exponential backoff retries and a
+- **signed outbound webhooks** for booking/hold events with optional kind filters
+  (`WEBHOOK_EVENTS`), secret rotation (comma-separated secrets), exponential backoff retries and a
   persistent dead-letter queue (`DLQ`);
+- **concurrent delivery workers** (`DELIVERY_WORKERS`) for due webhooks and reminders;
 - an **iCalendar feed** (`.ics`) of confirmed bookings for staff calendars;
-- a small **JSON admin API** to inspect the projection, deliveries, DLQ and reminders, and to retry
-  DLQ items.
+- a small **JSON admin API** and a self-contained **web dashboard** (`/`) to inspect the
+  projection, deliveries, DLQ and reminders, and to retry DLQ items;
+- optional **SQLite state backend** (`STATE_BACKEND=sqlite`, compiled in release/Docker builds)
+  alongside the default single-file JSON state;
+- Prometheus `/metrics` with counters, state gauges and delivery/sync latency histograms.
 
 It is a separate repository on purpose: the Rust kernel stays vertical-neutral and minimal, while
 this companion is an automation/ops project that talks to `bookingd` over HTTP.
@@ -29,7 +34,10 @@ this companion is an automation/ops project that talks to `bookingd` over HTTP.
 
 - A running `bookingd` with an API key (`BOOKING_API_KEY`) — see
   [booking-kit](https://github.com/manustik/booking-kit).
-- Go **1.24+** to build from source. No third-party Go modules are used.
+- Go **1.24+** to build from source. The default build (`go build ./...`, no build tags) uses only
+  the Go standard library. The optional SQLite state backend is compiled with `-tags sqlite` and
+  adds the pure-Go `modernc.org/sqlite` module (no cgo); Docker images and release binaries are
+  built with that tag.
 
 ## Quick start
 
@@ -63,6 +71,8 @@ On startup it polls once, then every `POLL_INTERVAL` (default `5s`). Each cycle:
 3. dispatches due reminders.
 
 Use `-once` to run a single cycle and exit (useful for cron-style runs or CI smoke tests).
+Open `http://127.0.0.1:8090/` for the operator dashboard (enter `ADMIN_TOKEN` in the page if one is
+configured; it is kept only in the browser tab's `sessionStorage`).
 
 ## Docker
 
@@ -88,8 +98,10 @@ Or build locally:
 docker build --build-arg VERSION=dev -t booking-kit-companion:dev .
 ```
 
-The image is a static Go binary on Alpine, runs as non-root `app` (UID 10001), persists state in
-`/data/companion-state.json`, exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
+The image is a static Go binary (built with `-tags sqlite`) on Alpine, runs as non-root `app`
+(UID 10001), persists state in `/data/companion-state.json` by default (set
+`STATE_BACKEND=sqlite` and `STATE_FILE=/data/companion-state.sqlite` to use the SQLite backend
+instead), exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
 `./booking-kit-companion -version` prints the build version.
 
 ### Full local stack (`docker-compose.yml`)
@@ -143,12 +155,15 @@ Environment variables and matching flags:
 | `BOOKING_URL` | `-booking-url` | `http://127.0.0.1:8080` | `bookingd` base URL |
 | `BOOKING_API_KEY` | `-api-key` | — (required) | API key for `GET /v1/events`; prefer the env var |
 | `WEBHOOK_URL` | `-webhook-url` | empty (disabled) | Target for signed event webhooks |
-| `WEBHOOK_SECRET` | `-webhook-secret` | empty | HMAC-SHA256 secret for `X-Booking-Signature` |
+| `WEBHOOK_SECRET` | `-webhook-secret` | empty | HMAC-SHA256 secret(s) for `X-Booking-Signature`; comma-separated newest-first for rotation |
+| `WEBHOOK_EVENTS` | `-webhook-events` | empty (all) | Comma-separated event kinds or prefixes (`booking.created`, `hold.*`) to deliver |
 | `REMINDER_URL` | `-reminder-url` | empty (logs reminders) | Target for signed reminder payloads |
-| `REMINDER_SECRET` | `-reminder-secret` | empty | HMAC-SHA256 secret for reminder signatures |
+| `REMINDER_SECRET` | `-reminder-secret` | empty | HMAC-SHA256 secret(s) for reminder signatures (comma-separated for rotation) |
 | `REMINDERS` | `-reminders` | `24h,1h` | Comma-separated lead times |
-| `LISTEN_ADDR` | `-listen` | `127.0.0.1:8090` | HTTP listen address for `/api/*`, `/ical*`, `/healthz` |
-| `STATE_FILE` | `-state` | `companion-state.json` | JSON state path (empty = in-memory) |
+| `DELIVERY_WORKERS` | `-workers` | `4` | Concurrent workers for due webhook/reminder deliveries |
+| `LISTEN_ADDR` | `-listen` | `127.0.0.1:8090` | HTTP listen address for `/`, `/api/*`, `/ical*`, `/healthz`, `/metrics` |
+| `STATE_BACKEND` | `-state-backend` | `json` | `json` (single file) or `sqlite` (requires a binary built with `-tags sqlite`) |
+| `STATE_FILE` | `-state` | `companion-state.json` | State path: JSON file or SQLite database (empty = in-memory JSON) |
 | `POLL_INTERVAL` | `-poll-interval` | `5s` | Event polling interval |
 | `RETRY_BASE` | `-retry-base` | `30s` | Base of the exponential retry backoff |
 | `MAX_ATTEMPTS` | `-max-attempts` | `5` | Attempts before a delivery becomes DLQ / a reminder fails |
@@ -166,17 +181,34 @@ Environment variables and matching flags:
 - Webhook delivery is **at-least-once**: state is saved before sending, so a crash after sending
   and before marking delivered may resend. Consumers should deduplicate by `X-Booking-Delivery`
   (the outbox event id) or the event `id`.
-- The state file is written with an atomic temp-file + rename and `0600` permissions. It contains
-  raw event payloads (including booking metadata), so treat it as sensitive data.
+- The JSON state file is written with an atomic temp-file + rename and `0600` permissions. It
+  contains raw event payloads (including booking metadata), so treat it as sensitive data and keep
+  it on a local disk.
+- With `STATE_BACKEND=sqlite` the same state document is stored in a single-row SQLite table
+  (`companion_state`), updated inside `BEGIN IMMEDIATE` transactions in WAL mode (`0600` database,
+  `busy_timeout=5s`). The SQLite backend allows several processes/containers to share the database
+  safely and is built into Docker images and release binaries; default source builds return an
+  error for `sqlite` until compiled with `-tags sqlite`.
 
 ### Webhooks
 
-- Every event (hold and booking events) is queued when `WEBHOOK_URL` is set.
+- Every event (hold and booking events) is queued when `WEBHOOK_URL` is set, unless
+  `WEBHOOK_EVENTS` filters it out. Patterns are exact event kinds or a trailing `*` prefix match
+  (for example `booking.*,hold.created`); the cursor still advances past filtered events.
+- Due deliveries are sent by up to `DELIVERY_WORKERS` concurrent workers; state updates are
+  serialized per delivery id, so retries and DLQ transitions remain consistent.
 - The request body is the JSON event exactly as returned by `bookingd` (`seq`, `id`, `tenant_id`,
   `kind`, `booking_id`, `hold_id`, `occurred_at`, `payload`).
 - Headers: `Content-Type: application/json`, `User-Agent: booking-kit-companion/0.1`,
   `X-Booking-Event`, `X-Booking-Delivery`, `X-Booking-Event-Seq` and
-  `X-Booking-Signature: sha256=<hex HMAC-SHA256 of the raw body with WEBHOOK_SECRET>`.
+  `X-Booking-Signature` (see below).
+- **Secret rotation**: `WEBHOOK_SECRET` / `REMINDER_SECRET` accept a comma-separated list, newest
+  first (for example `new-secret,old-secret`). The companion emits one `sha256=<hex HMAC-SHA256 of
+  the raw body>` signature per secret in `X-Booking-Signature`, comma-separated in that order. A
+  receiver should accept the request when **any** listed signature matches one of its own active
+  secrets (`examples/webhook-receiver` does this), so you can roll the receiver to the new secret
+  and then drop the old one from the companion without dropped deliveries. With a single secret the
+  header is the traditional single `sha256=<hex>` value.
 - A delivery succeeds on any `2xx`. Otherwise it is retried with backoff
   `RETRY_BASE * 2^(attempt-1)` (capped at 1 hour) until `MAX_ATTEMPTS`, then it moves to the DLQ.
 - `POST /api/dlq/{id}/retry` moves a DLQ item back to pending with a fresh attempt budget.
@@ -211,8 +243,9 @@ Environment variables and matching flags:
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
+| `GET` | `/` or `/dashboard` | none (static page) | Self-contained operator dashboard; it calls `/api/*` from the browser with the admin token | 
 | `GET` | `/healthz` | none | `{"status":"ok"}` |
-| `GET` | `/metrics` | none | Prometheus text metrics: process counters and state gauges |
+| `GET` | `/metrics` | none | Prometheus text metrics: counters, state gauges and latency histograms |
 | `GET` | `/api/status` | admin | Cursor, counts of bookings/reminders/deliveries, enabled features |
 | `GET` | `/api/bookings?status=` | admin | Booking projection |
 | `GET` | `/api/reminders?status=` | admin | Reminders (`pending`, `sent`, `failed`, `cancelled`) |
@@ -229,8 +262,14 @@ atomically.
 `/metrics` is unauthenticated by design (like `/healthz`); restrict it at the network layer if the
 companion is exposed. It reports counters (`booking_companion_events_processed_total`,
 `sync_errors_total`, `webhook_delivered_total`, `webhook_failures_total`, `webhook_dlq_total`,
-`reminders_sent_total`, `reminder_failures_total`) and gauges for cursor, bookings, reminders and
-deliveries by status.
+`reminders_sent_total`, `reminder_failures_total`), gauges for cursor, bookings, reminders and
+deliveries by status, and histograms (`booking_companion_webhook_delivery_duration_seconds`,
+`booking_companion_reminder_delivery_duration_seconds`, `booking_companion_sync_duration_seconds`).
+
+The dashboard at `/` is a single embedded HTML page (no external assets, CSP `default-src 'none'`
+with inline styles/scripts only) showing status cards, filterable reminders and deliveries, and
+the DLQ with per-item retry buttons. It is publicly readable as static HTML, so restrict the port
+or put it behind your reverse proxy if needed; all data endpoints stay protected by `ADMIN_TOKEN`.
 
 ## Development
 
@@ -239,6 +278,7 @@ gofmt -l .            # should print nothing
 go vet ./...
 go test ./...
 go test -race ./...   # Linux/macOS (requires cgo)
+go test -tags sqlite ./...   # exercises the optional SQLite state backend
 
 # End-to-end test against a real bookingd binary (also runs in CI):
 BOOKINGD_BIN=/path/to/bookingd go test ./integration -count=1 -v
@@ -250,10 +290,11 @@ delivery, reminder scheduling, iCal and metrics assertions against it.
 
 ### Releasing
 
-Push a `vX.Y.Z` tag (for example `v0.1.0`). `.github/workflows/release.yml` builds static binaries
-for linux/darwin/windows (amd64 + arm64 where applicable) with checksums, creates the GitHub
-Release, and pushes multi-arch companion + receiver images with semver tags to GHCR. The CI
-workflow checks `integration` against the released `booking-kit` tag (`v1.0.1`).
+Push a `vX.Y.Z` tag (for example `v0.2.0`). `.github/workflows/release.yml` builds static binaries
+(built with `-tags sqlite`, so they include both state backends) for linux/darwin/windows
+(amd64 + arm64 where applicable) with checksums, creates the GitHub Release, and pushes multi-arch
+companion + receiver images with semver tags to GHCR. The CI workflow checks `integration` against
+the released `booking-kit` tag (`v1.1.0`).
 
 Layout:
 
@@ -261,8 +302,8 @@ Layout:
 |---|---|
 | `cmd/booking-kit-companion` | CLI/flags, polling loop, graceful shutdown, HTTP server |
 | `internal/booking` | `bookingd` event feed client and event/booking JSON shapes |
-| `internal/state` | JSON state store (atomic writes, 0600) |
-| `internal/companion` | Event projection, reminders, webhook retries/DLQ, signing, metrics, HTTP handler |
+| `internal/state` | `Backend` interface, JSON file store (atomic writes, `0600`) and optional SQLite store (`-tags sqlite`) |
+| `internal/companion` | Event projection, reminders, concurrent webhook retries/DLQ, signing/rotation, histograms/metrics, HTTP handler and embedded `dashboard.html` |
 | `internal/ical` | RFC 5545 rendering (escaping, UTF-8-safe 75-octet folding, CRLF) |
 | `examples/webhook-receiver` | Example signed webhook/reminder sink (source + tests + Dockerfile) |
 | `integration` | End-to-end test against a real `bookingd` (runs when `BOOKINGD_BIN` is set) |
@@ -271,23 +312,29 @@ Layout:
 
 ## Limitations
 
-- One process / one state file writer; suitable for a single companion instance. The JSON store
-  rewrites the file on each update. For very high event volumes or active/active replicas, replace
-  `internal/state` with a SQL database and add leader election.
+- Run **one active companion** per bookingd feed. The JSON store rewrites the whole file per update
+  and assumes a single writer; the optional SQLite backend serializes updates across processes on
+  the same disk, but delivery claims are in-process only, so active/active replicas would duplicate
+  (at-least-once) deliveries and reminders. For HA or very high event volumes, front the companion
+  with leader election or replace `internal/state` plus the dispatcher with a queue-backed worker.
 - Event polling is cursor-based (no SSE/WebSocket); `POLL_INTERVAL` controls latency.
-- Webhooks and reminders are delivered sequentially inside a cycle (one at a time); a slow receiver
-  delays the rest of that cycle.
+- `DELIVERY_WORKERS` (default 4) parallelizes due webhooks and due reminders within one cycle; each
+  attempt still uses a 10 s HTTP client timeout and a slow receiver delays that cycle's completion.
 - The iCal feed exposes upcoming confirmed bookings known to the companion; protect the URL with
   `ICAL_TOKEN` if it is reachable beyond localhost.
+- The dashboard (`/`) is static HTML with inline CSS/JS (no build step, no external assets); it only
+  reads `/api/*` and calls the DLQ retry endpoint, so it has no write UI for anything else.
 
 ## Security
 
 - Use environment variables for `BOOKING_API_KEY`, `WEBHOOK_SECRET`, `REMINDER_SECRET`,
   `ADMIN_TOKEN` and `ICAL_TOKEN`; never commit them.
 - Terminate TLS and add network controls in front of the admin API and webhook/reminder targets.
-- Treat the state file (it contains raw event payloads) and logs as sensitive.
-- Webhook consumers must verify `X-Booking-Signature` with constant-time comparison and deduplicate
-  by `X-Booking-Delivery`.
+- Treat the state file (JSON or SQLite, including `-wal`/`-shm` sidecars) as sensitive: it contains
+  raw event payloads. Keep it in a `0700` directory; the companion creates JSON files with `0600`
+  and tightens SQLite files to `0600` (the directory mode governs on Windows).
+- Webhook consumers must verify `X-Booking-Signature` with constant-time comparison (accepting any
+  comma-separated signature during rotation) and deduplicate by `X-Booking-Delivery`.
 - **Report vulnerabilities privately**: see [`SECURITY.md`](SECURITY.md) and never open a public
   issue for a security problem.
 - Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.24 and

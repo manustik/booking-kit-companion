@@ -60,7 +60,10 @@ services:
       ICAL_TOKEN: ${ICAL_TOKEN:-change-me-ical-token}
       REMINDERS: ${REMINDERS:-24h,1h}
       LOG_FORMAT: json
-      STATE_FILE: /data/companion-state.json
+      STATE_BACKEND: ${STATE_BACKEND:-json}
+      STATE_FILE: ${STATE_FILE:-/data/companion-state.json}
+      DELIVERY_WORKERS: ${DELIVERY_WORKERS:-4}
+      WEBHOOK_EVENTS: ${WEBHOOK_EVENTS:-}
       LISTEN_ADDR: 0.0.0.0:8090
     depends_on:
       - bookingd

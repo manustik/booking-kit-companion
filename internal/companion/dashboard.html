@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>booking-kit companion</title>
+<style>
+  :root { color-scheme: light dark; --border: #8a8a8a55; --muted: #8a8a8a; --ok: #15803d; --bad: #b91c1c; --warn: #b45309; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 1.25rem; max-width: 1200px; margin-inline: auto; }
+  header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
+  h1 { font-size: 1.2rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+  .controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  input, select, button { font: inherit; padding: .35rem .55rem; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: inherit; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .6rem; }
+  .card { border: 1px solid var(--border); border-radius: 8px; padding: .6rem .75rem; }
+  .card .label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .03em; }
+  .card .value { font-size: 1.35rem; font-weight: 600; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--border); vertical-align: top; white-space: nowrap; }
+  td.wrap { white-space: normal; max-width: 420px; overflow-wrap: anywhere; }
+  tr:last-child td { border-bottom: 0; }
+  th { font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .status { font-weight: 600; }
+  .status.pending { color: var(--warn); }
+  .status.delivered, .status.sent { color: var(--ok); }
+  .status.dlq, .status.failed { color: var(--bad); }
+  .muted { color: var(--muted); }
+  .empty { padding: .8rem; color: var(--muted); }
+  #banner { margin-bottom: .75rem; padding: .5rem .75rem; border-radius: 6px; border: 1px solid var(--bad); color: var(--bad); display: none; white-space: pre-wrap; }
+  #banner.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <h1>booking-kit companion</h1>
+  <div class="controls">
+    <label for="token" class="muted">Admin token</label>
+    <input id="token" type="password" autocomplete="off" placeholder="ADMIN_TOKEN (if set)" size="22">
+    <button id="refresh" type="button">Refresh</button>
+    <label class="muted"><input id="auto" type="checkbox" checked> auto (10s)</label>
+    <span id="updated" class="muted"></span>
+  </div>
+</header>
+<div id="banner" role="alert"></div>
+
+<section>
+  <div id="cards" class="cards"></div>
+</section>
+
+<section>
+  <h2>Reminders</h2>
+  <div class="controls" style="margin-bottom:.5rem">
+    <select id="reminder-status" aria-label="Reminder status filter">
+      <option value="">All statuses</option>
+      <option value="pending">pending</option>
+      <option value="sent">sent</option>
+      <option value="failed">failed</option>
+      <option value="cancelled">cancelled</option>
+    </select>
+  </div>
+  <div class="table-wrap" id="reminders"></div>
+</section>
+
+<section>
+  <h2>Webhook deliveries</h2>
+  <div class="controls" style="margin-bottom:.5rem">
+    <select id="delivery-status" aria-label="Delivery status filter">
+      <option value="">All statuses</option>
+      <option value="pending">pending</option>
+      <option value="delivered">delivered</option>
+      <option value="dlq">dlq</option>
+    </select>
+  </div>
+  <div class="table-wrap" id="deliveries"></div>
+</section>
+
+<section>
+  <h2>Dead-letter queue</h2>
+  <div class="table-wrap" id="dlq"></div>
+</section>
+
+<script>
+(function () {
+  'use strict';
+  var tokenInput = document.getElementById('token');
+  var autoBox = document.getElementById('auto');
+  var banner = document.getElementById('banner');
+  var updated = document.getElementById('updated');
+  var storageKey = 'booking-kit-companion-admin-token';
+  try { tokenInput.value = sessionStorage.getItem(storageKey) || ''; } catch (e) {}
+  tokenInput.addEventListener('change', function () {
+    try { sessionStorage.setItem(storageKey, tokenInput.value); } catch (e) {}
+    refresh();
+  });
+
+  function showError(message) {
+    banner.textContent = message || '';
+    banner.classList.toggle('show', Boolean(message));
+  }
+
+  function api(path) {
+    var headers = { 'Accept': 'application/json' };
+    if (tokenInput.value) { headers['Authorization'] = 'Bearer ' + tokenInput.value; }
+    return fetch(path, { headers: headers, cache: 'no-store' }).then(function (res) {
+      if (res.status === 401) { throw new Error('Unauthorized: set ADMIN_TOKEN above (it is kept only in this browser tab).'); }
+      if (!res.ok) {
+        return res.text().then(function (text) {
+          var detail = text;
+          try { detail = JSON.parse(text).error || text; } catch (e) {}
+          throw new Error(path + ' failed: HTTP ' + res.status + (detail ? ' — ' + detail : ''));
+        });
+      }
+      return res.json();
+    });
+  }
+
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    if (className) { node.className = className; }
+    return node;
+  }
+
+  function renderCards(status) {
+    var root = document.getElementById('cards');
+    root.textContent = '';
+    var rem = status.reminders || {};
+    var del = status.deliveries || {};
+    var items = [
+      ['Cursor', status.cursor === null || status.cursor === undefined ? '—' : status.cursor],
+      ['Bookings', status.bookings],
+      ['Confirmed', status.confirmed_bookings],
+      ['Reminders pending', rem.pending || 0],
+      ['Reminders sent', rem.sent || 0],
+      ['Reminders failed', rem.failed || 0],
+      ['Reminders cancelled', rem.cancelled || 0],
+      ['Deliveries pending', del.pending || 0],
+      ['Deliveries delivered', del.delivered || 0],
+      ['Deliveries in DLQ', del.dlq || 0]
+    ];
+    items.forEach(function (item) {
+      var card = el('div', null, 'card');
+      card.appendChild(el('div', item[0], 'label'));
+      card.appendChild(el('div', item[1], 'value'));
+      root.appendChild(card);
+    });
+  }
+
+  function renderTable(rootId, headers, rows, emptyText) {
+    var root = document.getElementById(rootId);
+    root.textContent = '';
+    if (!rows.length) {
+      root.appendChild(el('div', emptyText, 'empty'));
+      return;
+    }
+    var table = el('table');
+    var thead = el('thead');
+    var headRow = el('tr');
+    headers.forEach(function (h) { headRow.appendChild(el('th', h)); });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = el('tbody');
+    rows.forEach(function (cells) {
+      var tr = el('tr');
+      cells.forEach(function (cell) {
+        var td = el('td');
+        if (cell && typeof cell === 'object') {
+          if (cell.className) { td.className = cell.className; }
+          if (cell.node) { td.appendChild(cell.node); } else { td.textContent = cell.text == null ? '' : String(cell.text); }
+        } else {
+          td.textContent = cell == null ? '' : String(cell);
+        }
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    root.appendChild(table);
+  }
+
+  function statusCell(value) {
+    return { text: value, node: null, className: 'status ' + value };
+  }
+
+  function renderReminders(items) {
+    var rows = items.map(function (r) {
+      return [
+        { text: r.id, className: 'wrap' },
+        { text: r.booking_id, className: 'wrap' },
+        r.due_at,
+        r.status,
+        r.attempts || 0,
+        { text: r.summary || '', className: 'wrap' },
+        { text: r.last_error || '', className: 'wrap' }
+      ];
+    });
+    renderTable('reminders', ['ID', 'Booking', 'Due at', 'Status', 'Attempts', 'Summary', 'Last error'], rows, 'No reminders.');
+  }
+
+  function renderDeliveries(rootId, items, withRetry) {
+    var headers = ['ID', 'Event', 'Seq', 'Status', 'Attempts', 'Last status', 'Next attempt', 'Last error'];
+    if (withRetry) { headers.push('Action'); }
+    var rows = items.map(function (d) {
+      var cells = [
+        { text: d.id, className: 'wrap' },
+        { text: d.event_kind },
+        d.event_seq,
+        { text: d.status, node: el('span', d.status, 'status ' + d.status), className: 'status ' + d.status },
+        d.attempts || 0,
+        d.last_status_code || '',
+        d.next_attempt_at || '',
+        { text: d.last_error || '', className: 'wrap' }
+      ];
+      if (withRetry) {
+        var button = el('button', 'Retry');
+        button.type = 'button';
+        button.addEventListener('click', function () {
+          button.disabled = true;
+          fetch('/api/dlq/' + encodeURIComponent(d.id) + '/retry', {
+            method: 'POST',
+            headers: tokenInput.value ? { 'Authorization': 'Bearer ' + tokenInput.value } : {}
+          }).then(function (res) {
+            if (!res.ok) {
+              return res.text().then(function (text) { throw new Error('Retry failed: HTTP ' + res.status + (text ? ' — ' + text : '')); });
+            }
+            refresh();
+          }).catch(function (err) { showError(err.message); button.disabled = false; });
+        });
+        cells.push({ node: button });
+      }
+      return cells;
+    });
+    renderTable(rootId, headers, rows, withRetry ? 'Dead-letter queue is empty.' : 'No deliveries.');
+  }
+
+  var refreshInFlight = false;
+  function refresh() {
+    if (refreshInFlight) { return; }
+    refreshInFlight = true;
+    var reminderStatus = document.getElementById('reminder-status').value;
+    var deliveryStatus = document.getElementById('delivery-status').value;
+    var q = function (status) { return status ? '?status=' + encodeURIComponent(status) : ''; };
+    Promise.all([
+      api('/api/status'),
+      api('/api/reminders' + q(reminderStatus)),
+      api('/api/deliveries' + q(deliveryStatus)),
+      api('/api/dlq')
+    ]).then(function (results) {
+      showError('');
+      renderCards(results[0]);
+      renderReminders(results[1].items || []);
+      renderDeliveries('deliveries', results[2].items || [], false);
+      renderDeliveries('dlq', results[3].items || [], true);
+      updated.textContent = 'updated ' + new Date().toLocaleTimeString();
+    }).catch(function (err) {
+      showError(err.message);
+      updated.textContent = '';
+    }).finally(function () { refreshInFlight = false; });
+  }
+
+  document.getElementById('refresh').addEventListener('click', refresh);
+  document.getElementById('reminder-status').addEventListener('change', refresh);
+  document.getElementById('delivery-status').addEventListener('change', refresh);
+  refresh();
+  setInterval(function () { if (autoBox.checked && !document.hidden) { refresh(); } }, 10000);
+})();
+</script>
+</body>
+</html>

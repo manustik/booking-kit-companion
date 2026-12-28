@@ -32,6 +32,48 @@ func TestParseOffsetsRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestParseSecrets(t *testing.T) {
+	got := parseSecrets(" new-secret , old-secret,new-secret ,, ")
+	want := []string{"new-secret", "old-secret"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("parseSecrets = %#v, want %#v", got, want)
+	}
+	if empty := parseSecrets(" , "); len(empty) != 0 {
+		t.Fatalf("parseSecrets(blank) = %#v, want empty", empty)
+	}
+}
+
+func TestParseEventFilters(t *testing.T) {
+	got, err := parseEventFilters(" booking.created, hold.* , booking.created ")
+	if err != nil {
+		t.Fatalf("parseEventFilters: %v", err)
+	}
+	if len(got) != 2 || got[0] != "booking.created" || got[1] != "hold.*" {
+		t.Fatalf("parseEventFilters = %#v", got)
+	}
+	if none, err := parseEventFilters("  "); err != nil || len(none) != 0 {
+		t.Fatalf("parseEventFilters(blank) = %#v, %v", none, err)
+	}
+	for _, raw := range []string{"bad kind", "booking.*.created", "book*ing", "a*b"} {
+		if _, err := parseEventFilters(raw); err == nil {
+			t.Errorf("parseEventFilters(%q) should fail", raw)
+		}
+	}
+}
+
+func TestOpenStateBackendSelection(t *testing.T) {
+	store, err := openStateBackend("json", "")
+	if err != nil {
+		t.Fatalf("open json backend: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, err := openStateBackend("bogus", ""); err == nil {
+		t.Fatal("unknown backend should fail")
+	}
+}
+
 func TestNewLogger(t *testing.T) {
 	var text bytes.Buffer
 	logger, err := newLogger("text", &text)

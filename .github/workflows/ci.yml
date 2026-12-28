@@ -42,11 +42,17 @@ jobs:
       - name: vet
         run: go vet ./...
 
-      - name: build
+      - name: build (default, stdlib only)
         run: go build ./...
 
       - name: test
         run: go test -race ./...
+
+      - name: vet (sqlite build tag)
+        run: go vet -tags sqlite ./...
+
+      - name: test (sqlite build tag)
+        run: go test -race -tags sqlite ./...
 
   govulncheck:
     name: govulncheck
@@ -119,7 +125,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: manustik/booking-kit
-          ref: v1.0.1
+          ref: v1.1.0
           path: .integration/booking-kit
           persist-credentials: false
 
@@ -138,4 +144,4 @@ jobs:
       - name: Run integration test against real bookingd
         env:
           BOOKINGD_BIN: ${{ github.workspace }}/.integration/booking-kit/target/debug/bookingd
-        run: go test ./integration -count=1 -v
+        run: go test -tags sqlite ./integration -count=1 -v

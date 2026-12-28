@@ -103,6 +103,11 @@ func Open(path string) (*Store, error) {
 	return store, nil
 }
 
+// Close releases the store; the JSON store has no open handles.
+func (s *Store) Close() error {
+	return nil
+}
+
 // Update runs fn under the store lock and atomically persists the resulting state.
 func (s *Store) Update(fn func(*State) error) error {
 	s.mu.Lock()
