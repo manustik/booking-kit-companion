@@ -1,5 +1,9 @@
 # booking-kit-companion
 
+[![CI](https://github.com/manustik/booking-kit-companion/actions/workflows/ci.yml/badge.svg)](https://github.com/manustik/booking-kit-companion/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/manustik/booking-kit-companion.svg)](https://pkg.go.dev/github.com/manustik/booking-kit-companion)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A small, zero-dependency Go service that consumes the **booking-kit** outbox (`GET /v1/events`) and
 automates the parts a booking product usually needs next:
 
@@ -30,7 +34,10 @@ this companion is an automation/ops project that talks to `bookingd` over HTTP.
 ## Quick start
 
 ```sh
+# from a clone of this repository
 go build -o bin/booking-kit-companion ./cmd/booking-kit-companion
+# or directly from the module:
+# go install github.com/manustik/booking-kit-companion/cmd/booking-kit-companion@latest
 
 export BOOKING_URL=http://127.0.0.1:8080
 export BOOKING_API_KEY=bk_live_...            # from `bookingd api-key create`
