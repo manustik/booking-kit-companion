@@ -36,12 +36,15 @@ func run() error {
 	bookingURL := flag.String("booking-url", envOr("BOOKING_URL", "http://127.0.0.1:8080"), "bookingd base URL (env BOOKING_URL)")
 	apiKey := flag.String("api-key", os.Getenv("BOOKING_API_KEY"), "bookingd API key (env BOOKING_API_KEY; required)")
 	webhookURL := flag.String("webhook-url", os.Getenv("WEBHOOK_URL"), "webhook target URL; empty disables webhook deliveries (env WEBHOOK_URL)")
-	webhookSecret := flag.String("webhook-secret", os.Getenv("WEBHOOK_SECRET"), "HMAC-SHA256 secret for webhook signatures (env WEBHOOK_SECRET)")
+	webhookSecret := flag.String("webhook-secret", os.Getenv("WEBHOOK_SECRET"), "HMAC-SHA256 secret(s) for webhook signatures, comma-separated newest first for rotation (env WEBHOOK_SECRET)")
+	webhookEvents := flag.String("webhook-events", os.Getenv("WEBHOOK_EVENTS"), "comma-separated event kinds to deliver (exact match or prefix*, e.g. booking.*); empty delivers all (env WEBHOOK_EVENTS)")
 	reminderURL := flag.String("reminder-url", os.Getenv("REMINDER_URL"), "reminder target URL; empty logs reminders (env REMINDER_URL)")
-	reminderSecret := flag.String("reminder-secret", os.Getenv("REMINDER_SECRET"), "HMAC-SHA256 secret for reminder signatures (env REMINDER_SECRET)")
+	reminderSecret := flag.String("reminder-secret", os.Getenv("REMINDER_SECRET"), "HMAC-SHA256 secret(s) for reminder signatures, comma-separated newest first for rotation (env REMINDER_SECRET)")
 	remindersFlag := flag.String("reminders", envOr("REMINDERS", "24h,1h"), "comma-separated lead times for reminders, e.g. 24h,1h (env REMINDERS)")
 	listen := flag.String("listen", envOr("LISTEN_ADDR", "127.0.0.1:8090"), "HTTP listen address for the API and iCal feed (env LISTEN_ADDR)")
-	statePath := flag.String("state", envOr("STATE_FILE", "companion-state.json"), "state file path; empty keeps state in memory (env STATE_FILE)")
+	statePath := flag.String("state", envOr("STATE_FILE", "companion-state.json"), "state file path (JSON file or SQLite database); empty keeps JSON state in memory (env STATE_FILE)")
+	stateBackend := flag.String("state-backend", envOr("STATE_BACKEND", "json"), "state backend: json or sqlite (sqlite requires a binary built with -tags sqlite) (env STATE_BACKEND)")
+	workers := flag.Int("workers", envInt("DELIVERY_WORKERS", 4), "concurrent workers for due webhook and reminder deliveries (env DELIVERY_WORKERS)")
 	pollInterval := flag.Duration("poll-interval", envDuration("POLL_INTERVAL", 5*time.Second), "event poll interval (env POLL_INTERVAL)")
 	retryBase := flag.Duration("retry-base", envDuration("RETRY_BASE", 30*time.Second), "base retry backoff for webhooks and reminders (env RETRY_BASE)")
 	maxAttempts := flag.Int("max-attempts", envInt("MAX_ATTEMPTS", 5), "attempts before a delivery moves to the DLQ or a reminder fails (env MAX_ATTEMPTS)")
@@ -65,7 +68,14 @@ func run() error {
 	if *maxAttempts <= 0 {
 		return errors.New("max attempts must be positive")
 	}
+	if *workers <= 0 {
+		return errors.New("workers must be positive")
+	}
 	offsets, err := parseOffsets(*remindersFlag)
+	if err != nil {
+		return err
+	}
+	eventKinds, err := parseEventFilters(*webhookEvents)
 	if err != nil {
 		return err
 	}
@@ -78,11 +88,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	store, err := state.Open(*statePath)
+	store, err := openStateBackend(*stateBackend, *statePath)
 	if err != nil {
 		return err
 	}
-	if *webhookURL != "" && *webhookSecret == "" {
+	defer func() { _ = store.Close() }()
+	if *webhookURL != "" && len(parseSecrets(*webhookSecret)) == 0 {
 		logger.Warn("WEBHOOK_SECRET is empty; webhook signatures use an empty key")
 	}
 	if *webhookURL == "" {
@@ -91,15 +102,20 @@ func run() error {
 	comp := companion.New(store, source, nil, companion.Config{
 		WebhookURL:      *webhookURL,
 		WebhookSecret:   *webhookSecret,
+		WebhookSecrets:  parseSecrets(*webhookSecret),
 		ReminderURL:     *reminderURL,
 		ReminderSecret:  *reminderSecret,
+		ReminderSecrets: parseSecrets(*reminderSecret),
 		ReminderOffsets: offsets,
+		WebhookEvents:   eventKinds,
+		DeliveryWorkers: *workers,
 		MaxAttempts:     *maxAttempts,
 		RetryBase:       *retryBase,
 		AdminToken:      *adminToken,
 		ICalToken:       *icalToken,
 		Logger:          logger,
 	})
+	logger.Info("state backend ready", "backend", strings.ToLower(strings.TrimSpace(*stateBackend)), "path", *statePath)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -170,6 +186,65 @@ func run() error {
 			runCycle()
 		}
 	}
+}
+
+func openStateBackend(name, path string) (state.Backend, error) {
+	var store state.Backend
+	var err error
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "json":
+		store, err = state.Open(path)
+	case "sqlite":
+		store, err = state.OpenSQLite(path)
+	default:
+		return nil, fmt.Errorf("unknown state backend %q (use json or sqlite)", name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// parseSecrets splits a comma-separated secret list (newest first), trimming whitespace and
+// dropping empty entries and duplicates while preserving order.
+func parseSecrets(raw string) []string {
+	var secrets []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		secret := strings.TrimSpace(part)
+		if secret == "" || seen[secret] {
+			continue
+		}
+		seen[secret] = true
+		secrets = append(secrets, secret)
+	}
+	return secrets
+}
+
+// parseEventFilters parses the optional WEBHOOK_EVENTS allowlist. Patterns are exact event kinds
+// or prefix wildcards such as `booking.*`.
+func parseEventFilters(raw string) ([]string, error) {
+	var filters []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		pattern := strings.TrimSpace(part)
+		if pattern == "" {
+			continue
+		}
+		for _, r := range pattern {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == '*') {
+				return nil, fmt.Errorf("invalid webhook event filter %q (use event kinds or prefixes like booking.*)", pattern)
+			}
+		}
+		if strings.Count(pattern, "*") > 1 || (strings.Contains(pattern, "*") && !strings.HasSuffix(pattern, "*")) {
+			return nil, fmt.Errorf("invalid webhook event filter %q (only a trailing * is supported)", pattern)
+		}
+		if !seen[pattern] {
+			seen[pattern] = true
+			filters = append(filters, pattern)
+		}
+	}
+	return filters, nil
 }
 
 func newLogger(format string, w io.Writer) (*slog.Logger, error) {

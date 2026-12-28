@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 // Poster performs one HTTP POST for webhooks or reminders. The companion only depends on this
@@ -51,4 +52,19 @@ func Sign(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// SignMany returns one `sha256=<hex>` signature per configured secret (newest/primary first),
+// joined with commas. Sending signatures for the new and previous secrets lets receivers rotate
+// secrets without dropping in-flight deliveries: they should accept the request when any value
+// matches one of their active secrets. An empty slice signs with an empty key (legacy behaviour).
+func SignMany(secrets []string, body []byte) string {
+	if len(secrets) == 0 {
+		secrets = []string{""}
+	}
+	parts := make([]string, 0, len(secrets))
+	for _, secret := range secrets {
+		parts = append(parts, Sign(secret, body))
+	}
+	return strings.Join(parts, ",")
 }

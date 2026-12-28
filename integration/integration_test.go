@@ -251,10 +251,7 @@ func TestCompanionAgainstRealBookingd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("booking client: %v", err)
 	}
-	store, err := state.Open(filepath.Join(tmp, "companion-state.json"))
-	if err != nil {
-		t.Fatalf("state.Open: %v", err)
-	}
+	store := openTestStore(t, tmp)
 	comp := companion.New(store, source, &companion.HTTPPoster{Client: receiver.Client()}, companion.Config{
 		WebhookURL:      receiver.URL + "/events",
 		WebhookSecret:   webhookSecret,

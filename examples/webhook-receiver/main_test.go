@@ -98,6 +98,29 @@ func TestRemindersSignatureAndPayload(t *testing.T) {
 	}
 }
 
+func TestSignatureRotationListAccepted(t *testing.T) {
+	body := []byte(`{"seq":8,"id":"evt-8","kind":"booking.created","payload":{}}`)
+	rotated := signature("new-secret", body) + "," + signature("webhook-secret", body)
+
+	// The receiver still holds the old secret: the second signature must verify.
+	request := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(body))
+	request.Header.Set("X-Booking-Signature", rotated)
+	response := httptest.NewRecorder()
+	testReceiver().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("rotated signature = %d %s", response.Code, response.Body.String())
+	}
+
+	// Whitespace around comma-separated values is tolerated.
+	spaced := signature("other", body) + ", " + signature("webhook-secret", body)
+	if !verifySignature("webhook-secret", spaced, body) {
+		t.Fatal("spaced rotated signature should verify")
+	}
+	if verifySignature("webhook-secret", signature("new-secret", body)+","+signature("other", body), body) {
+		t.Fatal("signature list without a matching secret must not verify")
+	}
+}
+
 func TestEmptySecretRejects(t *testing.T) {
 	rec := &receiver{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	body := []byte(`{"seq":1,"kind":"booking.created"}`)
