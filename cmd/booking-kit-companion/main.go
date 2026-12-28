@@ -22,6 +22,9 @@ import (
 	"github.com/manustik/booking-kit-companion/internal/state"
 )
 
+// version is overridden at build time with -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -46,8 +49,13 @@ func run() error {
 	adminToken := flag.String("admin-token", os.Getenv("ADMIN_TOKEN"), "bearer token protecting /api/*; empty leaves it open (env ADMIN_TOKEN)")
 	icalToken := flag.String("ical-token", os.Getenv("ICAL_TOKEN"), "secret path token for /ical/<token>.ics (env ICAL_TOKEN)")
 	once := flag.Bool("once", false, "run one sync + dispatch cycle and exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
+	if *showVersion {
+		fmt.Println("booking-kit-companion " + version)
+		return nil
+	}
 	if strings.TrimSpace(*apiKey) == "" {
 		return errors.New("BOOKING_API_KEY (or -api-key) is required")
 	}

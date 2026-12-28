@@ -5,11 +5,12 @@
 #           booking-kit-companion
 
 FROM golang:1.24-alpine AS build
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/booking-kit-companion ./cmd/booking-kit-companion
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/booking-kit-companion ./cmd/booking-kit-companion
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata \

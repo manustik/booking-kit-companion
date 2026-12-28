@@ -1,0 +1,15 @@
+# Local source-build override for docker-compose.yml (requires a sibling ../booking-kit checkout):
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build ...
+services:
+  bookingd:
+    build:
+      context: ../booking-kit
+      dockerfile: Dockerfile
+
+  webhook-receiver:
+    build:
+      context: .
+      dockerfile: examples/webhook-receiver/Dockerfile
+
+  companion:
+    build: .
