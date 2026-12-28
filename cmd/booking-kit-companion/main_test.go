@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,6 +29,35 @@ func TestParseOffsetsRejectsInvalid(t *testing.T) {
 		if _, err := parseOffsets(raw); err == nil {
 			t.Errorf("parseOffsets(%q) should fail", raw)
 		}
+	}
+}
+
+func TestNewLogger(t *testing.T) {
+	var text bytes.Buffer
+	logger, err := newLogger("text", &text)
+	if err != nil {
+		t.Fatalf("text logger: %v", err)
+	}
+	logger.Info("hello", "answer", 42)
+	if !strings.Contains(text.String(), "msg=hello") || !strings.Contains(text.String(), "answer=42") {
+		t.Fatalf("text log = %q", text.String())
+	}
+
+	var jsonOut bytes.Buffer
+	logger, err = newLogger("JSON", &jsonOut)
+	if err != nil {
+		t.Fatalf("json logger: %v", err)
+	}
+	logger.Info("hello", "answer", 42)
+	var decoded map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil {
+		t.Fatalf("json log is not valid JSON: %v (%q)", err, jsonOut.String())
+	}
+	if decoded["msg"] != "hello" || decoded["answer"] != float64(42) {
+		t.Fatalf("json log = %v", decoded)
+	}
+	if _, err := newLogger("xml", &text); err == nil {
+		t.Fatal("unknown log format should fail")
 	}
 }
 

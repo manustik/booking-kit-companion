@@ -1,0 +1,10 @@
+.git
+.github
+bin
+*.exe
+*.test
+companion-state.json*
+docker-compose.yml
+.env
+.env.*
+coverage*

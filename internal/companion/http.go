@@ -19,6 +19,7 @@ func (c *Companion) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "booking-kit-companion"})
 	})
+	mux.HandleFunc("GET /metrics", c.handleMetrics)
 	mux.HandleFunc("GET /api/status", c.admin(c.handleStatus))
 	mux.HandleFunc("GET /api/bookings", c.admin(c.handleBookings))
 	mux.HandleFunc("GET /api/reminders", c.admin(c.handleReminders))
@@ -178,6 +179,13 @@ func (c *Companion) handleRetry(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusOK, toDeliveryView(updated))
 	}
+}
+
+func (c *Companion) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, c.Metrics())
 }
 
 func (c *Companion) handleICal(w http.ResponseWriter, r *http.Request) {

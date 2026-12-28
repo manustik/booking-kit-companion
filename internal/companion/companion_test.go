@@ -643,6 +643,23 @@ func TestHTTPAPIAndCalendarFeed(t *testing.T) {
 		t.Fatalf("deliveries filter = %d %s", status, body)
 	}
 
+	// Prometheus metrics are exposed without auth (like /healthz) and include state + counters.
+	status, body, metricsHeaders := request(http.MethodGet, "/metrics", "")
+	if status != 200 || !strings.HasPrefix(metricsHeaders.Get("Content-Type"), "text/plain") {
+		t.Fatalf("metrics = %d %s", status, metricsHeaders.Get("Content-Type"))
+	}
+	for _, want := range []string{
+		"booking_companion_events_processed_total 1",
+		"booking_companion_webhook_failures_total 1",
+		"booking_companion_webhook_dlq_total 1",
+		"booking_companion_confirmed_bookings 1",
+		"booking_companion_deliveries_dlq 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q:\n%s", want, body)
+		}
+	}
+
 	if status, body, _ = request(http.MethodPost, "/api/dlq/evt-1/retry", "admin-secret"); status != 200 || !strings.Contains(body, `"status":"pending"`) || !strings.Contains(body, `"attempts":0`) {
 		t.Fatalf("retry = %d %s", status, body)
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -41,6 +42,7 @@ func run() error {
 	pollInterval := flag.Duration("poll-interval", envDuration("POLL_INTERVAL", 5*time.Second), "event poll interval (env POLL_INTERVAL)")
 	retryBase := flag.Duration("retry-base", envDuration("RETRY_BASE", 30*time.Second), "base retry backoff for webhooks and reminders (env RETRY_BASE)")
 	maxAttempts := flag.Int("max-attempts", envInt("MAX_ATTEMPTS", 5), "attempts before a delivery moves to the DLQ or a reminder fails (env MAX_ATTEMPTS)")
+	logFormat := flag.String("log-format", envOr("LOG_FORMAT", "text"), "log format: text or json (env LOG_FORMAT)")
 	adminToken := flag.String("admin-token", os.Getenv("ADMIN_TOKEN"), "bearer token protecting /api/*; empty leaves it open (env ADMIN_TOKEN)")
 	icalToken := flag.String("ical-token", os.Getenv("ICAL_TOKEN"), "secret path token for /ical/<token>.ics (env ICAL_TOKEN)")
 	once := flag.Bool("once", false, "run one sync + dispatch cycle and exit")
@@ -60,7 +62,10 @@ func run() error {
 		return err
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger, err := newLogger(*logFormat, os.Stdout)
+	if err != nil {
+		return err
+	}
 	source, err := bookingclient.NewClient(*bookingURL, *apiKey)
 	if err != nil {
 		return err
@@ -156,6 +161,18 @@ func run() error {
 		case <-ticker.C:
 			runCycle()
 		}
+	}
+}
+
+func newLogger(format string, w io.Writer) (*slog.Logger, error) {
+	options := &slog.HandlerOptions{Level: slog.LevelInfo}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "text":
+		return slog.New(slog.NewTextHandler(w, options)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, options)), nil
+	default:
+		return nil, fmt.Errorf("unknown log format %q (use text or json)", format)
 	}
 }
 
