@@ -1,0 +1,187 @@
+# booking-kit-companion
+
+A small, zero-dependency Go service that consumes the **booking-kit** outbox (`GET /v1/events`) and
+automates the parts a booking product usually needs next:
+
+- **reminders** before confirmed bookings (configurable lead times, e.g. 24 h and 1 h);
+- **signed outbound webhooks** for every booking/hold event, with exponential backoff retries and a
+  persistent dead-letter queue (`DLQ`);
+- an **iCalendar feed** (`.ics`) of confirmed bookings for staff calendars;
+- a small **JSON admin API** to inspect the projection, deliveries, DLQ and reminders, and to retry
+  DLQ items.
+
+It is a separate repository on purpose: the Rust kernel stays vertical-neutral and minimal, while
+this companion is an automation/ops project that talks to `bookingd` over HTTP.
+
+```text
+ bookingd ──GET /v1/events?after=<cursor>──▶ booking-kit-companion ──signed POST──▶ webhook / reminder targets
+ (Rust)                                      (Go, one binary)         │
+                                                                      ├─ state.json (cursor, bookings, reminders, deliveries)
+                                                                      ├─ GET /ical/<token>.ics  (confirmed bookings)
+                                                                      └─ GET /api/* (status, DLQ, retry, reminders, ...)
+```
+
+## Requirements
+
+- A running `bookingd` with an API key (`BOOKING_API_KEY`) — see
+  [booking-kit](https://github.com/manustik/booking-kit).
+- Go **1.24+** to build from source. No third-party Go modules are used.
+
+## Quick start
+
+```sh
+go build -o bin/booking-kit-companion ./cmd/booking-kit-companion
+
+export BOOKING_URL=http://127.0.0.1:8080
+export BOOKING_API_KEY=bk_live_...            # from `bookingd api-key create`
+export WEBHOOK_URL=http://127.0.0.1:9000/events
+export WEBHOOK_SECRET=change-me
+export REMINDER_URL=http://127.0.0.1:9000/reminders   # optional; empty logs reminders
+export REMINDER_SECRET=change-me-too
+export ADMIN_TOKEN=change-me-admin
+export ICAL_TOKEN=change-me-feed
+
+./bin/booking-kit-companion
+```
+
+PowerShell equivalent: set the variables with `$env:BOOKING_URL = '...'` etc., then run
+`.\bin\booking-kit-companion.exe`. Every flag can also be passed directly (`-booking-url`, ...); run
+with `-h` to list them.
+
+On startup it polls once, then every `POLL_INTERVAL` (default `5s`). Each cycle:
+
+1. fetches events after the persisted cursor and updates the projection (bookings, reminders) and
+   the webhook queue **in one atomic state update**;
+2. dispatches due webhook deliveries;
+3. dispatches due reminders.
+
+Use `-once` to run a single cycle and exit (useful for cron-style runs or CI smoke tests).
+
+## Configuration
+
+Environment variables and matching flags:
+
+| Env var | Flag | Default | Purpose |
+|---|---|---|---|
+| `BOOKING_URL` | `-booking-url` | `http://127.0.0.1:8080` | `bookingd` base URL |
+| `BOOKING_API_KEY` | `-api-key` | — (required) | API key for `GET /v1/events`; prefer the env var |
+| `WEBHOOK_URL` | `-webhook-url` | empty (disabled) | Target for signed event webhooks |
+| `WEBHOOK_SECRET` | `-webhook-secret` | empty | HMAC-SHA256 secret for `X-Booking-Signature` |
+| `REMINDER_URL` | `-reminder-url` | empty (logs reminders) | Target for signed reminder payloads |
+| `REMINDER_SECRET` | `-reminder-secret` | empty | HMAC-SHA256 secret for reminder signatures |
+| `REMINDERS` | `-reminders` | `24h,1h` | Comma-separated lead times |
+| `LISTEN_ADDR` | `-listen` | `127.0.0.1:8090` | HTTP listen address for `/api/*`, `/ical*`, `/healthz` |
+| `STATE_FILE` | `-state` | `companion-state.json` | JSON state path (empty = in-memory) |
+| `POLL_INTERVAL` | `-poll-interval` | `5s` | Event polling interval |
+| `RETRY_BASE` | `-retry-base` | `30s` | Base of the exponential retry backoff |
+| `MAX_ATTEMPTS` | `-max-attempts` | `5` | Attempts before a delivery becomes DLQ / a reminder fails |
+| `ADMIN_TOKEN` | `-admin-token` | empty (open) | Bearer token protecting `/api/*` |
+| `ICAL_TOKEN` | `-ical-token` | empty | When set, the feed lives at `/ical/<token>.ics`; `/ical.ics` returns 404 |
+
+## Behaviour
+
+### Event ingestion and idempotency
+
+- Polls `GET /v1/events?after=<cursor>&limit=100` (page limit 100) until a short page is returned.
+- The last processed `seq` is persisted as the cursor. Reprocessing an already-applied event is a
+  no-op, so a crash between state saves cannot duplicate reminders or projection rows.
+- Webhook delivery is **at-least-once**: state is saved before sending, so a crash after sending
+  and before marking delivered may resend. Consumers should deduplicate by `X-Booking-Delivery`
+  (the outbox event id) or the event `id`.
+- The state file is written with an atomic temp-file + rename and `0600` permissions. It contains
+  raw event payloads (including booking metadata), so treat it as sensitive data.
+
+### Webhooks
+
+- Every event (hold and booking events) is queued when `WEBHOOK_URL` is set.
+- The request body is the JSON event exactly as returned by `bookingd` (`seq`, `id`, `tenant_id`,
+  `kind`, `booking_id`, `hold_id`, `occurred_at`, `payload`).
+- Headers: `Content-Type: application/json`, `User-Agent: booking-kit-companion/0.1`,
+  `X-Booking-Event`, `X-Booking-Delivery`, `X-Booking-Event-Seq` and
+  `X-Booking-Signature: sha256=<hex HMAC-SHA256 of the raw body with WEBHOOK_SECRET>`.
+- A delivery succeeds on any `2xx`. Otherwise it is retried with backoff
+  `RETRY_BASE * 2^(attempt-1)` (capped at 1 hour) until `MAX_ATTEMPTS`, then it moves to the DLQ.
+- `POST /api/dlq/{id}/retry` moves a DLQ item back to pending with a fresh attempt budget.
+
+### Reminders
+
+- For a confirmed `booking.created` or `booking.rescheduled`, a reminder is scheduled at
+  `start - offset` for every offset in `REMINDERS` that is still in the future.
+- `booking.rescheduled` cancels the old pending reminders and schedules new ones;
+  `booking.cancelled`, `booking.completed` and `booking.no_show` cancel pending reminders.
+- When a reminder is due:
+  - with `REMINDER_URL` set, the companion posts a signed JSON body
+    `{"type":"reminder.due","reminder_id","booking_id","offset_seconds","due_at","starts_at","summary"}`
+    with `X-Booking-Reminder` and `X-Booking-Signature` headers, retrying like webhooks and marking
+    the reminder `failed` after `MAX_ATTEMPTS`;
+  - otherwise it logs `reminder due` and marks it `sent`.
+- Reminder delivery is intentionally transport-agnostic: point `REMINDER_URL` at your email/push/
+  chat bridge.
+
+### iCalendar feed
+
+- `GET /ical.ics` (or `GET /ical/<ICAL_TOKEN>.ics` when `ICAL_TOKEN` is set) returns an RFC 5545
+  calendar (`text/calendar`) with one `VEVENT` per confirmed booking, using the earliest allocation
+  start and latest allocation end of that booking as `DTSTART`/`DTEND`.
+- `SUMMARY` comes from `metadata.service`, `metadata.title` or `metadata.name`, falling back to
+  `Booking <first 8 chars of id>`.
+- Cancelled/completed/no-show bookings are excluded from the feed.
+- The feed is generated from the companion's projection; if the companion starts from a fresh
+  state file with an already-advanced `bookingd`, it only knows about future events.
+
+### HTTP endpoints
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `GET` | `/healthz` | none | `{"status":"ok"}` |
+| `GET` | `/api/status` | admin | Cursor, counts of bookings/reminders/deliveries, enabled features |
+| `GET` | `/api/bookings?status=` | admin | Booking projection |
+| `GET` | `/api/reminders?status=` | admin | Reminders (`pending`, `sent`, `failed`, `cancelled`) |
+| `GET` | `/api/deliveries?status=` | admin | Webhook deliveries without raw bodies |
+| `GET` | `/api/dlq` | admin | Deliveries in the dead-letter queue |
+| `POST` | `/api/dlq/{id}/retry` | admin | Requeue a DLQ delivery (`404` unknown, `409` not in DLQ) |
+| `GET` | `/ical.ics` or `/ical/<token>.ics` | none / token | iCalendar feed of confirmed bookings |
+
+Admin auth is `Authorization: Bearer <ADMIN_TOKEN>` when `ADMIN_TOKEN` is configured. `/api/*` is
+open when it is empty (the default listen address is `127.0.0.1` only). Responses are JSON with a
+small `{"error":"..."}` shape for failures. `Retry` and all other state mutations are persisted
+atomically.
+
+## Development
+
+```sh
+gofmt -l .            # should print nothing
+go vet ./...
+go test ./...
+go test -race ./...   # Linux/macOS (requires cgo)
+```
+
+Layout:
+
+| Path | Contents |
+|---|---|
+| `cmd/booking-kit-companion` | CLI/flags, polling loop, graceful shutdown, HTTP server |
+| `internal/booking` | `bookingd` event feed client and event/booking JSON shapes |
+| `internal/state` | JSON state store (atomic writes, 0600) |
+| `internal/companion` | Event projection, reminders, webhook retries/DLQ, signing, HTTP handler |
+| `internal/ical` | RFC 5545 rendering (escaping, UTF-8-safe 75-octet folding, CRLF) |
+| `LICENSE` | Apache-2.0 |
+
+## Limitations
+
+- One process / one state file writer; suitable for a single companion instance. The JSON store
+  rewrites the file on each update. For very high event volumes or active/active replicas, replace
+  `internal/state` with a SQL database and add leader election.
+- Event polling is cursor-based (no SSE/WebSocket); `POLL_INTERVAL` controls latency.
+- Webhooks and reminders are delivered sequentially inside a cycle.
+- The iCal feed exposes upcoming confirmed bookings known to the companion; protect the URL with
+  `ICAL_TOKEN` if it is reachable beyond localhost.
+
+## Security
+
+- Use environment variables for `BOOKING_API_KEY`, `WEBHOOK_SECRET`, `REMINDER_SECRET`,
+  `ADMIN_TOKEN` and `ICAL_TOKEN`; never commit them.
+- Terminate TLS and add network controls in front of the admin API and webhook/reminder targets.
+- Treat the state file (it contains raw event payloads) and logs as sensitive.
+- Webhook consumers must verify `X-Booking-Signature` with constant-time comparison and deduplicate
+  by `X-Booking-Delivery`.

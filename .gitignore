@@ -1,0 +1,6 @@
+/bin/
+*.exe
+*.test
+companion-state.json
+companion-state.json.tmp
+.DS_Store
