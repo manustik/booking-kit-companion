@@ -82,7 +82,7 @@ jobs:
         run: docker build -t booking-kit-companion:ci .
 
       - name: Smoke test companion image
-        run: docker run --rm booking-kit-companion:ci -h | grep -q "booking-url"
+        run: docker run --rm booking-kit-companion:ci -h 2>&1 | grep -q "booking-url"
 
       - name: Build example webhook receiver image
         run: docker build -f examples/webhook-receiver/Dockerfile -t booking-kit-companion-receiver:ci .
