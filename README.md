@@ -108,7 +108,7 @@ instead), exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
 
 `docker-compose.yml` brings up **PostgreSQL + `bookingd` + companion + the example webhook/reminder
 receiver** from published GHCR images (`BOOKINGD_VERSION` defaults to `1.1.0`,
-`COMPANION_VERSION` to `0.1.0`):
+`COMPANION_VERSION` to `0.2.0`):
 
 ```sh
 cp .env.example .env                    # set secrets (never commit .env)
@@ -199,7 +199,7 @@ Environment variables and matching flags:
   serialized per delivery id, so retries and DLQ transitions remain consistent.
 - The request body is the JSON event exactly as returned by `bookingd` (`seq`, `id`, `tenant_id`,
   `kind`, `booking_id`, `hold_id`, `occurred_at`, `payload`).
-- Headers: `Content-Type: application/json`, `User-Agent: booking-kit-companion/0.1`,
+- Headers: `Content-Type: application/json`, `User-Agent: booking-kit-companion/0.2`,
   `X-Booking-Event`, `X-Booking-Delivery`, `X-Booking-Event-Seq` and
   `X-Booking-Signature` (see below).
 - **Secret rotation**: `WEBHOOK_SECRET` / `REMINDER_SECRET` accept a comma-separated list, newest
