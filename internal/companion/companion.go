@@ -53,6 +53,9 @@ type Config struct {
 	// WebhookEvents optionally restricts webhook deliveries to these event kinds (exact match,
 	// or a trailing `*` prefix match such as `booking.*`). Empty delivers every event kind.
 	WebhookEvents []string
+	// Webhooks configures multiple independent webhook destinations. When empty, WebhookURL /
+	// WebhookSecrets / WebhookEvents are used as a single legacy target.
+	Webhooks []WebhookTarget
 	// DeliveryWorkers is the number of concurrent workers for due webhook/reminder deliveries.
 	DeliveryWorkers int
 	MaxAttempts     int
@@ -99,6 +102,18 @@ func New(store state.Backend, source booking.EventSource, poster Poster, cfg Con
 	}
 	if cfg.DeliveryWorkers <= 0 {
 		cfg.DeliveryWorkers = 1
+	}
+	if len(cfg.Webhooks) == 0 && cfg.WebhookURL != "" {
+		cfg.Webhooks = []WebhookTarget{{
+			URL:     cfg.WebhookURL,
+			Secrets: cfg.WebhookSecrets,
+			Events:  cfg.WebhookEvents,
+		}}
+	}
+	for i := range cfg.Webhooks {
+		if len(cfg.Webhooks[i].Secrets) == 0 {
+			cfg.Webhooks[i].Secrets = []string{""}
+		}
 	}
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = defaultMaxAttempts
@@ -171,15 +186,19 @@ func (c *Companion) processEvent(event booking.Event) error {
 		}
 		now := c.now()
 
-		if c.cfg.WebhookURL != "" && c.kindAllowed(event.Kind) {
-			body, err := json.Marshal(event)
-			if err != nil {
-				return fmt.Errorf("encode event %d: %w", event.Seq, err)
+		var body []byte
+		for _, target := range c.cfg.Webhooks {
+			if !kindAllowed(target.Events, event.Kind) {
+				continue
 			}
-			deliveryID := event.ID
-			if deliveryID == "" {
-				deliveryID = fmt.Sprintf("seq-%d", event.Seq)
+			if body == nil {
+				var err error
+				body, err = json.Marshal(event)
+				if err != nil {
+					return fmt.Errorf("encode event %d: %w", event.Seq, err)
+				}
 			}
+			deliveryID := eventDeliveryID(event, target.ID)
 			seen := false
 			for _, existing := range st.Deliveries {
 				if existing.ID == deliveryID {
@@ -191,6 +210,7 @@ func (c *Companion) processEvent(event booking.Event) error {
 				next := now
 				st.Deliveries = append(st.Deliveries, state.Delivery{
 					ID:              deliveryID,
+					TargetID:        target.ID,
 					EventSeq:        event.Seq,
 					EventID:         event.ID,
 					EventKind:       event.Kind,
@@ -326,20 +346,17 @@ func shortID(id string) string {
 	return id
 }
 
-// kindAllowed reports whether event kind passes the optional WebhookEvents filter.
-func (c *Companion) kindAllowed(kind string) bool {
-	if len(c.cfg.WebhookEvents) == 0 {
-		return true
+// eventDeliveryID returns the state key for one event/target pair. The legacy single target
+// keeps the historical "<event id>" key; multi-target setups use "<target id>:<event id>".
+func eventDeliveryID(event booking.Event, targetID string) string {
+	base := event.ID
+	if base == "" {
+		base = fmt.Sprintf("seq-%d", event.Seq)
 	}
-	for _, pattern := range c.cfg.WebhookEvents {
-		if pattern == kind {
-			return true
-		}
-		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && strings.HasPrefix(kind, prefix) {
-			return true
-		}
+	if targetID == "" {
+		return base
 	}
-	return false
+	return targetID + ":" + base
 }
 
 // forEachConcurrent runs fn(0..n-1) on up to DeliveryWorkers goroutines and waits for all of them.
@@ -381,7 +398,7 @@ func (c *Companion) forEachConcurrent(n int, fn func(int)) {
 // DispatchWebhooks attempts every pending delivery that is due at the current clock time,
 // using up to Config.DeliveryWorkers concurrent workers.
 func (c *Companion) DispatchWebhooks(ctx context.Context) {
-	if c.cfg.WebhookURL == "" {
+	if len(c.cfg.Webhooks) == 0 {
 		return
 	}
 	now := c.now()
@@ -396,18 +413,57 @@ func (c *Companion) DispatchWebhooks(ctx context.Context) {
 		}
 		due = append(due, delivery)
 	}
-	c.forEachConcurrent(len(due), func(i int) { c.deliverWebhook(ctx, due[i]) })
+	targets := make(map[string]WebhookTarget, len(c.cfg.Webhooks))
+	for _, target := range c.cfg.Webhooks {
+		targets[target.ID] = target
+	}
+	c.forEachConcurrent(len(due), func(i int) {
+		target, found := targets[due[i].TargetID]
+		c.deliverWebhook(ctx, due[i], target, found)
+	})
 }
 
-func (c *Companion) deliverWebhook(ctx context.Context, delivery state.Delivery) {
+func (c *Companion) deliverWebhook(ctx context.Context, delivery state.Delivery, target WebhookTarget, targetFound bool) {
+	if !targetFound {
+		attemptNow := c.now()
+		reason := fmt.Sprintf("webhook target %q is no longer configured", delivery.TargetID)
+		updateErr := c.store.Update(func(st *state.State) error {
+			for i := range st.Deliveries {
+				item := &st.Deliveries[i]
+				if item.ID != delivery.ID || item.Status != state.DeliveryPending {
+					continue
+				}
+				item.Attempts++
+				item.LastAttemptAt = &attemptNow
+				item.NextAttemptAt = nil
+				item.Status = state.DeliveryDLQ
+				item.LastError = reason
+				break
+			}
+			return nil
+		})
+		if updateErr != nil {
+			c.logger.Error("persist removed webhook target", "delivery_id", delivery.ID, "error", updateErr)
+		}
+		c.webhookFailures.Add(1)
+		c.webhookDLQ.Add(1)
+		c.logger.Warn("webhook delivery moved to DLQ", "delivery_id", delivery.ID, "target", delivery.TargetID, "reason", reason)
+		return
+	}
 	headers := map[string]string{
 		"X-Booking-Event":     delivery.EventKind,
 		"X-Booking-Delivery":  delivery.ID,
 		"X-Booking-Event-Seq": strconv.FormatInt(delivery.EventSeq, 10),
-		"X-Booking-Signature": SignMany(c.cfg.WebhookSecrets, delivery.Body),
+		"X-Booking-Signature": SignMany(target.Secrets, delivery.Body),
+	}
+	if delivery.EventID != "" {
+		headers["X-Booking-Event-ID"] = delivery.EventID
+	}
+	if target.ID != "" {
+		headers["X-Booking-Target"] = target.ID
 	}
 	started := time.Now()
-	statusCode, sendErr := c.poster.Post(ctx, c.cfg.WebhookURL, delivery.Body, headers)
+	statusCode, sendErr := c.poster.Post(ctx, target.URL, delivery.Body, headers)
 	c.webhookLatency.Observe(time.Since(started))
 	attemptNow := c.now()
 	movedToDLQ := false

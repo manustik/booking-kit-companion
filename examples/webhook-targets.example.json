@@ -1,0 +1,16 @@
+{
+  "targets": [
+    {
+      "id": "crm",
+      "url": "https://crm.example.test/hooks/booking-kit",
+      "secret": "replace-with-crm-new-secret,replace-with-crm-old-secret",
+      "events": ["booking.created", "booking.rescheduled", "booking.cancelled"]
+    },
+    {
+      "id": "ops",
+      "url": "https://ops.example.test/hooks/booking-kit",
+      "secret_env": "OPS_WEBHOOK_SECRET",
+      "events": ["booking.*", "hold.*"]
+    }
+  ]
+}

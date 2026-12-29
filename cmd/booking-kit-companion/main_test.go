@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +60,34 @@ func TestParseEventFilters(t *testing.T) {
 		if _, err := parseEventFilters(raw); err == nil {
 			t.Errorf("parseEventFilters(%q) should fail", raw)
 		}
+	}
+}
+
+func TestLoadWebhookTargets(t *testing.T) {
+	if targets, err := loadWebhookTargets("", ""); err != nil || targets != nil {
+		t.Fatalf("empty config = %v, %v; want nil, nil", targets, err)
+	}
+	inline := `[{"id":"crm","url":"https://crm.example/hook","secret":"s"}]`
+	targets, err := loadWebhookTargets("", inline)
+	if err != nil || len(targets) != 1 || targets[0].ID != "crm" {
+		t.Fatalf("inline targets = %+v, %v", targets, err)
+	}
+	file := filepath.Join(t.TempDir(), "targets.json")
+	if err := os.WriteFile(file, []byte(`{"targets":[{"id":"ops","url":"https://ops.example/hook","secret":"s"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targets, err = loadWebhookTargets(file, "")
+	if err != nil || len(targets) != 1 || targets[0].ID != "ops" {
+		t.Fatalf("file targets = %+v, %v", targets, err)
+	}
+	if _, err := loadWebhookTargets(file, inline); err == nil {
+		t.Fatal("setting both file and inline targets should fail")
+	}
+	if _, err := loadWebhookTargets(filepath.Join(t.TempDir(), "missing.json"), ""); err == nil {
+		t.Fatal("missing file should fail")
+	}
+	if _, err := loadWebhookTargets("", `[{"id":"x"}]`); err == nil {
+		t.Fatal("invalid inline targets should fail")
 	}
 }
 

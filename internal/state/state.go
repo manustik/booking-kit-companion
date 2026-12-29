@@ -37,9 +37,12 @@ type Reminder struct {
 	LastError     string     `json:"last_error,omitempty"`
 }
 
-// Delivery is a queued webhook delivery for one outbox event.
+// Delivery is a queued webhook delivery for one outbox event. TargetID is empty for the legacy
+// single WEBHOOK_URL target and holds the configured webhook target id for multi-target setups
+// (the Delivery ID is then "<target_id>:<event_id>" so every target tracks attempts separately).
 type Delivery struct {
 	ID              string          `json:"id"`
+	TargetID        string          `json:"target_id,omitempty"`
 	EventSeq        int64           `json:"event_seq"`
 	EventID         string          `json:"event_id"`
 	EventKind       string          `json:"event_kind"`
