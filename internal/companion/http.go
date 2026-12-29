@@ -73,13 +73,21 @@ func (c *Companion) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			confirmed++
 		}
 	}
+	targetIDs := make([]string, 0, len(c.cfg.Webhooks))
+	for _, target := range c.cfg.Webhooks {
+		if target.ID != "" {
+			targetIDs = append(targetIDs, target.ID)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cursor":                snapshot.Cursor,
 		"bookings":              len(snapshot.Bookings),
 		"confirmed_bookings":    confirmed,
 		"reminders":             reminders,
 		"deliveries":            deliveries,
-		"webhook_enabled":       c.cfg.WebhookURL != "",
+		"webhook_enabled":       len(c.cfg.Webhooks) > 0,
+		"webhook_targets":       len(c.cfg.Webhooks),
+		"webhook_target_ids":    targetIDs,
 		"reminder_http_enabled": c.cfg.ReminderURL != "",
 		"ical_token_required":   c.cfg.ICalToken != "",
 		"admin_token_required":  c.cfg.AdminToken != "",
@@ -114,6 +122,7 @@ func (c *Companion) handleReminders(w http.ResponseWriter, r *http.Request) {
 
 type deliveryView struct {
 	ID              string     `json:"id"`
+	TargetID        string     `json:"target_id,omitempty"`
 	EventSeq        int64      `json:"event_seq"`
 	EventID         string     `json:"event_id"`
 	EventKind       string     `json:"event_kind"`
@@ -131,6 +140,7 @@ type deliveryView struct {
 func toDeliveryView(d state.Delivery) deliveryView {
 	return deliveryView{
 		ID:              d.ID,
+		TargetID:        d.TargetID,
 		EventSeq:        d.EventSeq,
 		EventID:         d.EventID,
 		EventKind:       d.EventKind,
@@ -150,16 +160,22 @@ func (c *Companion) handleDeliveries(w http.ResponseWriter, r *http.Request) {
 	c.writeDeliveries(w, r, r.URL.Query().Get("status"))
 }
 
-func (c *Companion) handleDLQ(w http.ResponseWriter, _ *http.Request) {
-	c.writeDeliveries(w, nil, state.DeliveryDLQ)
+func (c *Companion) handleDLQ(w http.ResponseWriter, r *http.Request) {
+	c.writeDeliveries(w, r, state.DeliveryDLQ)
 }
 
 func (c *Companion) writeDeliveries(w http.ResponseWriter, r *http.Request, status string) {
-	_ = r
+	targetFilter := ""
+	if r != nil {
+		targetFilter = r.URL.Query().Get("target")
+	}
 	snapshot := c.store.Snapshot()
 	items := make([]deliveryView, 0, len(snapshot.Deliveries))
 	for _, delivery := range snapshot.Deliveries {
 		if status != "" && delivery.Status != status {
+			continue
+		}
+		if targetFilter != "" && delivery.TargetID != targetFilter {
 			continue
 		}
 		items = append(items, toDeliveryView(delivery))

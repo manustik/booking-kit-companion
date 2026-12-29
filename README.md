@@ -9,8 +9,9 @@ outbox (`GET /v1/events`) and automates the parts a booking product usually need
 
 - **reminders** before confirmed bookings (configurable lead times, e.g. 24 h and 1 h);
 - **signed outbound webhooks** for booking/hold events with optional kind filters
-  (`WEBHOOK_EVENTS`), secret rotation (comma-separated secrets), exponential backoff retries and a
-  persistent dead-letter queue (`DLQ`);
+  (`WEBHOOK_EVENTS`), **multiple independent targets** (own URL, secret(s) and event filter per
+  target), secret rotation (comma-separated secrets), exponential backoff retries and a persistent
+  dead-letter queue (`DLQ`);
 - **concurrent delivery workers** (`DELIVERY_WORKERS`) for due webhooks and reminders;
 - an **iCalendar feed** (`.ics`) of confirmed bookings for staff calendars;
 - a small **JSON admin API** and a self-contained **web dashboard** (`/`) to inspect the
@@ -156,7 +157,9 @@ Environment variables and matching flags:
 | `BOOKING_API_KEY` | `-api-key` | — (required) | API key for `GET /v1/events`; prefer the env var |
 | `WEBHOOK_URL` | `-webhook-url` | empty (disabled) | Target for signed event webhooks |
 | `WEBHOOK_SECRET` | `-webhook-secret` | empty | HMAC-SHA256 secret(s) for `X-Booking-Signature`; comma-separated newest-first for rotation |
-| `WEBHOOK_EVENTS` | `-webhook-events` | empty (all) | Comma-separated event kinds or prefixes (`booking.created`, `hold.*`) to deliver |
+| `WEBHOOK_EVENTS` | `-webhook-events` | empty (all) | Comma-separated event kinds or prefixes (`booking.created`, `hold.*`) to deliver (legacy single-target mode) |
+| `WEBHOOK_TARGETS_FILE` | `-webhook-targets-file` | empty | JSON file with multiple webhook targets (id, url, secret/secret_env, events); replaces `WEBHOOK_URL` |
+| `WEBHOOK_TARGETS` | `-webhook-targets` | empty | Inline JSON array/object with multiple webhook targets (alternative to `WEBHOOK_TARGETS_FILE`) |
 | `REMINDER_URL` | `-reminder-url` | empty (logs reminders) | Target for signed reminder payloads |
 | `REMINDER_SECRET` | `-reminder-secret` | empty | HMAC-SHA256 secret(s) for reminder signatures (comma-separated for rotation) |
 | `REMINDERS` | `-reminders` | `24h,1h` | Comma-separated lead times |
@@ -212,6 +215,53 @@ Environment variables and matching flags:
 - A delivery succeeds on any `2xx`. Otherwise it is retried with backoff
   `RETRY_BASE * 2^(attempt-1)` (capped at 1 hour) until `MAX_ATTEMPTS`, then it moves to the DLQ.
 - `POST /api/dlq/{id}/retry` moves a DLQ item back to pending with a fresh attempt budget.
+
+#### Multiple webhook targets
+
+Set `WEBHOOK_TARGETS_FILE=/path/to/webhook-targets.json` (or pass the same JSON in
+`WEBHOOK_TARGETS`) to deliver events to several destinations, each with its own URL, secret
+rotation list and optional event filter. When targets are configured, `WEBHOOK_URL`,
+`WEBHOOK_SECRET` and `WEBHOOK_EVENTS` are ignored for webhooks (a warning is logged if
+`WEBHOOK_URL` is still set); reminders keep using `REMINDER_URL`/`REMINDER_SECRET`.
+
+See [`examples/webhook-targets.example.json`](examples/webhook-targets.example.json):
+
+```json
+{
+  "targets": [
+    {
+      "id": "crm",
+      "url": "https://crm.example.test/hooks/booking-kit",
+      "secret": "crm-new-secret,crm-old-secret",
+      "events": ["booking.created", "booking.rescheduled", "booking.cancelled"]
+    },
+    {
+      "id": "ops",
+      "url": "https://ops.example.test/hooks/booking-kit",
+      "secret_env": "OPS_WEBHOOK_SECRET",
+      "events": ["booking.*", "hold.*"]
+    }
+  ]
+}
+```
+
+- A top-level JSON array is also accepted. Per target: `id` (optional, default `target-N`;
+  letters/digits/`._-`, unique, max 64 chars), `url` (absolute `http`/`https`), `secret` (inline
+  comma-separated newest-first list) **or** `secret_env` (name of an env var holding that list),
+  and `events` (exact kinds or trailing `*` prefixes; empty/omitted = every event). Unknown JSON
+  fields are rejected so typos fail at startup.
+- Keep the file `0600` when it contains inline secrets, or prefer `secret_env` and inject secrets
+  from your secret manager/container environment.
+- Every matching target gets its own delivery state with ID `<target_id>:<event_id>` (the legacy
+  single `WEBHOOK_URL` keeps the historical `<event_id>` ID). Requests carry
+  `X-Booking-Target: <id>`, `X-Booking-Delivery`, `X-Booking-Event-ID` (original event id),
+  `X-Booking-Event`, `X-Booking-Event-Seq` and `X-Booking-Signature` computed with that target's
+  secrets. Deduplicate per target using `X-Booking-Event-ID` (or the body `id`).
+- If a target is removed from the configuration while deliveries for it are pending, those
+  deliveries move to the DLQ with an explanatory `last_error` instead of retrying forever.
+- `GET /api/status` reports `webhook_targets` and `webhook_target_ids`; `GET /api/deliveries` and
+  `GET /api/dlq` accept `?target=<id>` to filter, and delivery rows expose `target_id`. The
+  dashboard shows the target column and target count.
 
 ### Reminders
 
@@ -336,7 +386,8 @@ Layout:
   raw event payloads. Keep it in a `0700` directory; the companion creates JSON files with `0600`
   and tightens SQLite files to `0600` (the directory mode governs on Windows).
 - Webhook consumers must verify `X-Booking-Signature` with constant-time comparison (accepting any
-  comma-separated signature during rotation) and deduplicate by `X-Booking-Delivery`.
+  comma-separated signature during rotation) and deduplicate by `X-Booking-Delivery` (or, with
+  multiple targets, by `X-Booking-Target` + `X-Booking-Event-ID`).
 - **Report vulnerabilities privately**: see [`SECURITY.md`](SECURITY.md) and never open a public
   issue for a security problem.
 - Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.24 and

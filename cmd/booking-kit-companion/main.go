@@ -38,6 +38,8 @@ func run() error {
 	webhookURL := flag.String("webhook-url", os.Getenv("WEBHOOK_URL"), "webhook target URL; empty disables webhook deliveries (env WEBHOOK_URL)")
 	webhookSecret := flag.String("webhook-secret", os.Getenv("WEBHOOK_SECRET"), "HMAC-SHA256 secret(s) for webhook signatures, comma-separated newest first for rotation (env WEBHOOK_SECRET)")
 	webhookEvents := flag.String("webhook-events", os.Getenv("WEBHOOK_EVENTS"), "comma-separated event kinds to deliver (exact match or prefix*, e.g. booking.*); empty delivers all (env WEBHOOK_EVENTS)")
+	webhookTargetsFile := flag.String("webhook-targets-file", os.Getenv("WEBHOOK_TARGETS_FILE"), "JSON file with multiple webhook targets (id, url, secret/secret_env, events); replaces WEBHOOK_URL (env WEBHOOK_TARGETS_FILE)")
+	webhookTargetsJSON := flag.String("webhook-targets", os.Getenv("WEBHOOK_TARGETS"), "JSON array/object with multiple webhook targets, alternative to -webhook-targets-file (env WEBHOOK_TARGETS)")
 	reminderURL := flag.String("reminder-url", os.Getenv("REMINDER_URL"), "reminder target URL; empty logs reminders (env REMINDER_URL)")
 	reminderSecret := flag.String("reminder-secret", os.Getenv("REMINDER_SECRET"), "HMAC-SHA256 secret(s) for reminder signatures, comma-separated newest first for rotation (env REMINDER_SECRET)")
 	remindersFlag := flag.String("reminders", envOr("REMINDERS", "24h,1h"), "comma-separated lead times for reminders, e.g. 24h,1h (env REMINDERS)")
@@ -79,6 +81,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	webhookTargets, err := loadWebhookTargets(*webhookTargetsFile, *webhookTargetsJSON)
+	if err != nil {
+		return err
+	}
 
 	logger, err := newLogger(*logFormat, os.Stdout)
 	if err != nil {
@@ -93,21 +99,30 @@ func run() error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	if *webhookURL != "" && len(parseSecrets(*webhookSecret)) == 0 {
+	if len(webhookTargets) > 0 {
+		if *webhookURL != "" {
+			logger.Warn("WEBHOOK_URL is ignored because webhook targets are configured; remove it or unset WEBHOOK_TARGETS_FILE/WEBHOOK_TARGETS")
+		}
+		targetIDs := make([]string, 0, len(webhookTargets))
+		for _, target := range webhookTargets {
+			targetIDs = append(targetIDs, target.ID)
+		}
+		logger.Info("webhook targets configured", "count", len(webhookTargets), "targets", strings.Join(targetIDs, ","))
+	} else if *webhookURL != "" && len(parseSecrets(*webhookSecret)) == 0 {
 		logger.Warn("WEBHOOK_SECRET is empty; webhook signatures use an empty key")
-	}
-	if *webhookURL == "" {
-		logger.Info("webhook deliveries disabled (set WEBHOOK_URL to enable)")
+	} else if *webhookURL == "" {
+		logger.Info("webhook deliveries disabled (set WEBHOOK_URL or WEBHOOK_TARGETS_FILE to enable)")
 	}
 	comp := companion.New(store, source, nil, companion.Config{
 		WebhookURL:      *webhookURL,
 		WebhookSecret:   *webhookSecret,
 		WebhookSecrets:  parseSecrets(*webhookSecret),
+		WebhookEvents:   eventKinds,
+		Webhooks:        webhookTargets,
 		ReminderURL:     *reminderURL,
 		ReminderSecret:  *reminderSecret,
 		ReminderSecrets: parseSecrets(*reminderSecret),
 		ReminderOffsets: offsets,
-		WebhookEvents:   eventKinds,
 		DeliveryWorkers: *workers,
 		MaxAttempts:     *maxAttempts,
 		RetryBase:       *retryBase,
@@ -186,6 +201,28 @@ func run() error {
 			runCycle()
 		}
 	}
+}
+
+// loadWebhookTargets reads multi-target webhook configuration from a file or an inline JSON
+// value (mutually exclusive). Both empty returns nil, meaning "use the legacy WEBHOOK_URL".
+func loadWebhookTargets(file, inline string) ([]companion.WebhookTarget, error) {
+	file = strings.TrimSpace(file)
+	inline = strings.TrimSpace(inline)
+	if file != "" && inline != "" {
+		return nil, errors.New("set either WEBHOOK_TARGETS_FILE or WEBHOOK_TARGETS, not both")
+	}
+	if file == "" && inline == "" {
+		return nil, nil
+	}
+	data := []byte(inline)
+	if file != "" {
+		var err error
+		data, err = os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read webhook targets file: %w", err)
+		}
+	}
+	return companion.ParseWebhookTargets(data)
 }
 
 func openStateBackend(name, path string) (state.Backend, error) {

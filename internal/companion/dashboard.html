@@ -141,7 +141,8 @@
       ['Reminders cancelled', rem.cancelled || 0],
       ['Deliveries pending', del.pending || 0],
       ['Deliveries delivered', del.delivered || 0],
-      ['Deliveries in DLQ', del.dlq || 0]
+      ['Deliveries in DLQ', del.dlq || 0],
+      ['Webhook targets', status.webhook_targets || 0]
     ];
     items.forEach(function (item) {
       var card = el('div', null, 'card');
@@ -203,11 +204,12 @@
   }
 
   function renderDeliveries(rootId, items, withRetry) {
-    var headers = ['ID', 'Event', 'Seq', 'Status', 'Attempts', 'Last status', 'Next attempt', 'Last error'];
+    var headers = ['ID', 'Target', 'Event', 'Seq', 'Status', 'Attempts', 'Last status', 'Next attempt', 'Last error'];
     if (withRetry) { headers.push('Action'); }
     var rows = items.map(function (d) {
       var cells = [
         { text: d.id, className: 'wrap' },
+        { text: d.target_id || '—' },
         { text: d.event_kind },
         d.event_seq,
         { text: d.status, node: el('span', d.status, 'status ' + d.status), className: 'status ' + d.status },
