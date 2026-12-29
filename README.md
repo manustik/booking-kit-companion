@@ -109,7 +109,7 @@ instead), exposes `8090` and has a container `HEALTHCHECK` on `/healthz`.
 
 `docker-compose.yml` brings up **PostgreSQL + `bookingd` + companion + the example webhook/reminder
 receiver** from published GHCR images (`BOOKINGD_VERSION` defaults to `1.1.0`,
-`COMPANION_VERSION` to `0.2.0`):
+`COMPANION_VERSION` to `0.3.0`):
 
 ```sh
 cp .env.example .env                    # set secrets (never commit .env)
@@ -340,7 +340,7 @@ delivery, reminder scheduling, iCal and metrics assertions against it.
 
 ### Releasing
 
-Push a `vX.Y.Z` tag (for example `v0.2.0`). `.github/workflows/release.yml` builds static binaries
+Push a `vX.Y.Z` tag (for example `v0.3.0`). `.github/workflows/release.yml` builds static binaries
 (built with `-tags sqlite`, so they include both state backends) for linux/darwin/windows
 (amd64 + arm64 where applicable) with checksums, creates the GitHub Release, and pushes multi-arch
 companion + receiver images with semver tags to GHCR. Release binaries are covered by GitHub build
