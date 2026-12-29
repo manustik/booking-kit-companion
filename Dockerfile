@@ -4,7 +4,7 @@
 #           -e BOOKING_URL=http://127.0.0.1:8080 -e BOOKING_API_KEY=bk_... \
 #           booking-kit-companion
 
-FROM golang:1.24-alpine AS build
+FROM golang:1.26-alpine AS build
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./

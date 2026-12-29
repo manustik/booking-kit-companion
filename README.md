@@ -35,7 +35,7 @@ this companion is an automation/ops project that talks to `bookingd` over HTTP.
 
 - A running `bookingd` with an API key (`BOOKING_API_KEY`) — see
   [booking-kit](https://github.com/manustik/booking-kit).
-- Go **1.24+** to build from source. The default build (`go build ./...`, no build tags) uses only
+- Go **1.26+** to build from source. The default build (`go build ./...`, no build tags) uses only
   the Go standard library. The optional SQLite state backend is compiled with `-tags sqlite` and
   adds the pure-Go `modernc.org/sqlite` module (no cgo); Docker images and release binaries are
   built with that tag.
@@ -390,7 +390,7 @@ Layout:
   multiple targets, by `X-Booking-Target` + `X-Booking-Event-ID`).
 - **Report vulnerabilities privately**: see [`SECURITY.md`](SECURITY.md) and never open a public
   issue for a security problem.
-- Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.24 and
+- Repository hardening: `main` requires PRs, linear history and green checks (`test` on Go 1.26 and
   stable running default and `-tags sqlite` suites with `-race`, `govulncheck`, CodeQL, `docker`,
   `integration`); workflows pin third-party actions to commit SHAs with `persist-credentials:
   false` and minimal `GITHUB_TOKEN` permissions; Dependabot alerts/security updates, secret
